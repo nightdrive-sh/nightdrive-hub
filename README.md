@@ -18,8 +18,9 @@ On the machine that will be the Hub, as its own user (not root), from a checkout
 ./install-server.sh --uninstall   # all but the data folder
 ```
 
-It makes `~/nightdrive-hub` (700), a systemd user service on a Unix socket and `tailscale serve` on HTTPS port 8470
-(`--port`; 443 is often a web server's already), then prints the address for `nightdrive hub join`. Two things need
+It makes `~/nightdrive-hub` (700), a systemd user service on a Unix socket, a nightly timer (below) and
+`tailscale serve` on HTTPS port 8470 (`--port`; 443 is often a web server's already), then prints the address for
+`nightdrive hub join`. Two things need
 sudo once, and it prints them when they're missing: `loginctl enable-linger` (the Hub runs while you're logged out) and
 `tailscale serve` (Tailscale lets only root serve a Unix socket). It stops rather than take a port something else uses.
 
@@ -32,6 +33,29 @@ python3 -m hub serve --data ~/nightdrive-hub                 # a Unix socket for
 
 The second is the real one: only the machine's own Tailscale user gets in (`--owner LOGIN` on a tagged machine).
 Any user of the computer can reach the first.
+
+## Backup, restore, check, prune
+
+Every device has the live files, so a lost Hub is replaced by a new, empty one: the devices fill it again and delete
+nothing (the client's `fresh.py`). What only the Hub has is the history, and a backup covers that and the day the
+devices are lost too.
+
+```sh
+python3 -m hub backup --data DATA DEST [--link]    # DEST brought up to date; safe while the Hub serves
+python3 -m hub restore DEST --data NEWDIR          # NEWDIR (new or empty) made the Hub DEST holds, with a new id
+python3 -m hub doctor --data DATA [--fix]          # hub.db sound, every version's file there with its hash, files/ right
+python3 -m hub prune --data DATA [--days 90] [--dry-run]   # let go of versions replaced more than 90 days ago
+```
+
+Each takes `--json` and exits 1 when something is wrong. A backup is `hub.db` (SQLite's own online copy) and the
+history files, copied (`--link`: hard links, for the same disk); `files/` is made again on restore. The restored Hub
+gets a new id, so devices start fresh with it and an edit made after the backup isn't rolled back to its older copy.
+`doctor --fix` and `restore` take the data folder's lock (`hub.lock`), so the Hub must be stopped for `--fix`, and two
+Hubs can't serve one folder. Prune keeps live versions and tombstones; it marks the rows pruned and removes the files.
+
+`install-server.sh` sets up `nightdrive-hub-nightly.timer` (03:30): prune, backup to `~/nightdrive-hub-backup`
+(`--backup DIR`), doctor. A run that finds a problem fails, so `systemctl --user --failed` shows it. The copy is on the
+same machine: to keep one elsewhere, back that folder up with your own tool.
 
 ## Try it with curl
 

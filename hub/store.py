@@ -11,6 +11,7 @@ Every write and deletion holds one lock and one SQLite write transaction, so ver
 that has seen version 9 of a collection has seen everything below it (protocol.md › Changes).
 """
 import collections
+import fcntl
 import hashlib
 import os
 import sqlite3
@@ -31,8 +32,12 @@ CREATE TABLE IF NOT EXISTS files (
 CREATE INDEX IF NOT EXISTS files_by_version ON files (collection, version);
 CREATE TABLE IF NOT EXISTS history (
     version INTEGER PRIMARY KEY, collection TEXT NOT NULL, path TEXT NOT NULL,
-    hash TEXT, size INTEGER NOT NULL, deleted INTEGER NOT NULL, at REAL NOT NULL);
+    hash TEXT, size INTEGER NOT NULL, deleted INTEGER NOT NULL, at REAL NOT NULL,
+    pruned INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS history_by_path ON history (collection, path, version);
 """
+# Added after the first Hubs were made: (table, column, its definition), put in by Store() where missing
+COLUMNS = [("history", "pruned", "INTEGER NOT NULL DEFAULT 0")]
 
 Entry = collections.namedtuple("Entry", "path version hash size deleted")
 Upload = collections.namedtuple("Upload", "tmp hash size")
@@ -66,10 +71,40 @@ def _entry(row):
     return Entry(row[0], row[1], row[2], row[3], bool(row[4])) if row else None
 
 
+class Busy(Exception):
+    """Another Hub (or a restore, or doctor --fix) has this data folder."""
+
+
+def take(data):
+    """The data folder's lock (DATA/hub.lock), held for as long as the returned file is open: one Hub per folder, and
+    what changes the folder behind the Hub's back (restore, doctor --fix) waits for it to stop."""
+    f = open(os.path.join(data, "hub.lock"), "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        raise Busy("A Hub is running on %s: stop it first (systemctl --user stop nightdrive-hub)" % data)
+    return f
+
+
+def connect(data):
+    """hub.db, made or brought up to date. A second process (backup, prune) waits for the Hub's write rather than
+    failing at once."""
+    db = sqlite3.connect(os.path.join(data, "hub.db"), check_same_thread=False, isolation_level=None, timeout=30)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=FULL")      # a version a client was told about survives a power cut
+    db.executescript(SCHEMA)
+    for table, column, decl in COLUMNS:
+        if column not in [r[1] for r in db.execute("PRAGMA table_info(%s)" % table)]:
+            db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
+    return db
+
+
 class Store:
-    def __init__(self, data):
+    def __init__(self, data, lock=True):
         self.data = os.path.abspath(data)
         os.makedirs(self.data, mode=0o700, exist_ok=True)
+        self.held = take(self.data) if lock else None
         self.tmp = os.path.join(self.data, ".tmp")
         os.makedirs(self.tmp, exist_ok=True)
         for leftover in os.listdir(self.tmp):     # bodies of requests a stop cut short
@@ -77,12 +112,15 @@ class Store:
         self.lock = threading.Lock()
         # One connection behind the lock: the Hub serves one person, and one writer at a time is what keeps versions
         # in order anyway. isolation_level=None so the transactions below are exactly the ones written.
-        self.db = sqlite3.connect(os.path.join(self.data, "hub.db"), check_same_thread=False, isolation_level=None)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")      # a version a client was told about survives a power cut
-        self.db.executescript(SCHEMA)
+        self.db = connect(self.data)
         self.server_id = self._server_id()
         self.settle()
+
+    def close(self):
+        self.db.close()
+        if self.held:
+            self.held.close()
+            self.held = None
 
     def _server_id(self):
         row = self.db.execute("SELECT value FROM meta WHERE key = 'server'").fetchone()

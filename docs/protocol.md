@@ -42,8 +42,12 @@ A path in a URL is percent-encoded segment by segment, as URLs are (`My%20note.m
 {"name": "Nightdrive Hub", "protocol": 1, "server": "6f0c…-…"}
 ```
 
-`server` is this Hub's id, made when its data folder is first used. A client that finds a different one is talking to
-a new Hub (the old one was lost or replaced): it starts over, sending all it has and deleting nothing (Hub 5).
+`server` is this Hub's id, made when its data folder is first used, and made anew when the Hub is restored from a
+backup. A client that finds a different one is talking to a new Hub (the old one was lost, replaced or restored): it
+starts over, sending all it has and deleting nothing. So does a client whose Hub has the same id but a newest version
+(Collections) older than one the client has seen: the data folder was put back by hand. Starting over, a client tells
+which side of a difference is newer from what it agreed on with the Hub before (contents it has seen are older); when
+it can't tell, it keeps both.
 
 ### Collections: `GET /v1/collections`
 
@@ -132,10 +136,12 @@ The Hub is for one person's devices.
 
 ```
 DATA/hub.db                      versions and history (SQLite)
+DATA/hub.lock                    held by the running Hub: one Hub per folder (restore, doctor --fix wait for it)
 DATA/<collection>/files/<path>   each live file as it is, to read or back up without the Hub
 DATA/<collection>/history/<version>-<name>   every version ever written
 ```
 
 A live file and its newest history entry are the same file on disk (a hard link), so the copy costs no space. The
 Hub reads from `history/`, which never changes, so a read never gets content from a write that is half done. `files/`
-is a view: don't edit it by hand (`hub doctor` will find such edits, Hub 5).
+is a view: don't edit it by hand (`hub doctor` finds such edits). Pruning (`hub prune`) removes the history file of a
+version replaced long ago and marks its row `pruned`; live versions and tombstones are never pruned.

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Install Nightdrive Hub on this machine for its own user, and put it on the user's tailnet.
 #
-#   ./install-server.sh [--port 8470] [--data ~/nightdrive-hub] [--owner LOGIN] [--dry-run]
+#   ./install-server.sh [--port 8470] [--data ~/nightdrive-hub] [--backup ~/nightdrive-hub-backup] [--owner LOGIN]
+#                       [--dry-run]
 #   ./install-server.sh --uninstall [--dry-run]
 #
 # Runs from a checkout of this repo, as the user whose Hub it is (never root), and may be run again: it only does
@@ -14,14 +15,19 @@
 #   ~/.local/share/nightdrive-hub/hub/                    a copy of the server's code
 #   ~/.config/systemd/user/nightdrive-hub.service         the server, on a Unix socket in $XDG_RUNTIME_DIR
 #   tailscale serve --https=PORT                          the tailnet's HTTPS to that socket
-# --uninstall removes all but DATA, which it leaves for the user to keep or delete.
+#   ~/.config/systemd/user/nightdrive-hub-nightly.{service,timer}   each night: prune (90 days), a copy to BACKUP,
+#                                                         doctor (a failed run shows in systemctl --user --failed)
+# --uninstall removes all but DATA and BACKUP, which it leaves for the user to keep or delete.
 set -euo pipefail
 
 PORT=8470                                   # the Hub's usual port; 443 is often a web server's already
 DATA="$HOME/nightdrive-hub"
+BACKUP="$HOME/nightdrive-hub-backup"       # the nightly copy: the same disk, so a guard against mistakes, not a fault
 APP="${XDG_DATA_HOME:-$HOME/.local/share}/nightdrive-hub"
 UNIT_NAME=nightdrive-hub.service
-UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$UNIT_NAME"
+UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+UNIT="$UNITS/$UNIT_NAME"
+NIGHTLY=nightdrive-hub-nightly
 RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 SOCK="$RUNTIME/nightdrive-hub/hub.sock"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,12 +35,13 @@ OWNER=""
 DRY=0
 UNINSTALL=0
 
-usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --port) PORT="$2"; shift ;;
         --data) DATA="$2"; shift ;;
+        --backup) BACKUP="$2"; shift ;;
         --owner) OWNER="$2"; shift ;;
         --dry-run) DRY=1 ;;
         --uninstall) UNINSTALL=1 ;;
@@ -55,7 +62,10 @@ run() {
 [ "$(id -u)" != 0 ] || die "run this as the Hub's own user, not root: the Hub is a user's service."
 [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "--port is a number 1-65535."
 case "$DATA" in /*) ;; *) DATA="$PWD/$DATA" ;; esac
-case "$DATA$OWNER" in *[%\"\\]*) die "--data and --owner can't hold %, \" or \\ (they go in a systemd unit)." ;; esac
+case "$BACKUP" in /*) ;; *) BACKUP="$PWD/$BACKUP" ;; esac
+case "$DATA$BACKUP$OWNER" in
+    *[%\"\\]*) die "--data, --backup and --owner can't hold %, \" or \\ (they go in a systemd unit)." ;;
+esac
 [ "$DRY" = 0 ] || note "(dry run: nothing is changed)"
 
 have_tailscale() { command -v tailscale >/dev/null 2>&1; }
@@ -85,10 +95,14 @@ if [ "$UNINSTALL" = 1 ]; then
     if [ -f "$UNIT" ]; then
         run systemctl --user disable --now "$UNIT_NAME" || true
         run rm -f "$UNIT"
-        run systemctl --user daemon-reload
     else
         note "no service: nothing to stop"
     fi
+    if [ -f "$UNITS/$NIGHTLY.timer" ]; then
+        run systemctl --user disable --now "$NIGHTLY.timer" || true
+        run rm -f "$UNITS/$NIGHTLY.timer" "$UNITS/$NIGHTLY.service"
+    fi
+    run systemctl --user daemon-reload
     say "Removing the server's code"
     if [ -d "$APP" ]; then run rm -rf "$APP"; else note "no code in $APP"; fi
     say "Taking the Hub off the tailnet"
@@ -103,6 +117,7 @@ if [ "$UNINSTALL" = 1 ]; then
     say "Left as it is: the data"
     note "$DATA holds the synced files and their history. Every device has its own copy, so"
     note "deleting this loses nothing the devices don't have: rm -rf '$DATA'"
+    [ ! -d "$BACKUP" ] || note "$BACKUP is the nightly copy of it: rm -rf '$BACKUP'"
     exit 0
 fi
 
@@ -176,6 +191,44 @@ if [ "$DRY" = 0 ]; then
         die "the service didn't start. See: journalctl --user -u $UNIT_NAME -n 20"
     note "running, on $SOCK"
 fi
+
+say "Each night: prune versions replaced over 90 days ago, copy to $BACKUP, check (doctor)"
+# Prune first, so the copy matches the Hub; doctor last, so a problem fails the run where systemctl shows it
+want_nightly_service="[Unit]
+Description=Nightdrive Hub: prune, copy and check the data
+
+[Service]
+Type=oneshot
+WorkingDirectory=$APP
+ExecStart=$PY -m hub prune --data \"$DATA\"
+ExecStart=$PY -m hub backup --data \"$DATA\" \"$BACKUP\"
+ExecStart=$PY -m hub doctor --data \"$DATA\"
+UMask=0077
+Nice=10
+NoNewPrivileges=yes"
+want_nightly_timer="[Unit]
+Description=Nightdrive Hub: each night
+
+[Timer]
+OnCalendar=*-*-* 03:30
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target"
+if [ -f "$UNITS/$NIGHTLY.service" ] && [ "$(cat "$UNITS/$NIGHTLY.service")" = "$want_nightly_service" ] &&
+    [ -f "$UNITS/$NIGHTLY.timer" ] && [ "$(cat "$UNITS/$NIGHTLY.timer")" = "$want_nightly_timer" ]; then
+    note "up to date"
+elif [ "$DRY" = 1 ]; then
+    note "would write $UNITS/$NIGHTLY.service and .timer"
+else
+    printf '%s\n' "$want_nightly_service" >"$UNITS/$NIGHTLY.service"
+    printf '%s\n' "$want_nightly_timer" >"$UNITS/$NIGHTLY.timer"
+    note "wrote $UNITS/$NIGHTLY.service and .timer"
+    run systemctl --user daemon-reload
+fi
+run systemctl --user enable --now "$NIGHTLY.timer"
+note "the last run: systemctl --user status $NIGHTLY; now: systemctl --user start $NIGHTLY"
 
 say "Keeping it running when you're logged out (linger)"
 if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = yes ]; then

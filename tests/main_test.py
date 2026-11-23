@@ -54,6 +54,33 @@ class MainTest(unittest.TestCase):
                 p.communicate(timeout=10)
                 self.assertEqual(p.returncode, 2)
 
+    def hub_json(self, *args, code=0):
+        p = subprocess.run([sys.executable, "-m", "hub", *args, "--json"], cwd=helpers.ROOT, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(p.returncode, code, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_backup_restore_doctor_prune_with_json(self):
+        data, copy, new = (os.path.join(self.dir, n) for n in ("data", "copy", "new"))
+        p = self.run_hub("serve", "--data", data, "--port", "0")
+        try:
+            p.stdout.readline()
+            self.assertEqual(self.hub_json("doctor", "--data", data), {"problems": [], "fixed": 0, "moved_to": None})
+            self.assertEqual(self.hub_json("backup", "--data", data, copy)["files"], 0)
+            self.assertEqual(self.hub_json("prune", "--data", data, "--dry-run")["versions"], 0)
+            busy = self.hub_json("restore", copy, "--data", data, code=1)
+            self.assertIn("isn't empty", busy["error"])
+        finally:
+            p.send_signal(signal.SIGTERM)
+            p.wait(timeout=5)
+            p.stdout.close()
+            p.stderr.close()
+        r = self.hub_json("restore", copy, "--data", new)
+        self.assertEqual(r["files"], 0)
+        self.assertNotEqual(r["server"], r["restored_from"])
+        self.assertEqual(self.hub_json("doctor", "--data", os.path.join(self.dir, "none"), code=1)["error"][:9],
+                         "No Hub in")
+
 
 if __name__ == "__main__":
     unittest.main()

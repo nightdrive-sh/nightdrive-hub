@@ -48,7 +48,7 @@ class TempHub:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
-        self.store.db.close()
+        self.store.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
 

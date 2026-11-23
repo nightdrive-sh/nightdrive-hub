@@ -21,7 +21,7 @@ class StoreTest(unittest.TestCase):
         self.s = store.Store(self.data)
 
     def tearDown(self):
-        self.s.db.close()
+        self.s.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def put(self, path, base, body, coll="tasks"):
@@ -86,7 +86,7 @@ class StoreTest(unittest.TestCase):
 
     def test_server_id_stays_across_restarts(self):
         sid = self.s.server_id
-        self.s.db.close()
+        self.s.close()
         self.s = store.Store(self.data)
         self.assertEqual(self.s.server_id, sid)
 
@@ -110,7 +110,7 @@ class StoreTest(unittest.TestCase):
         with open(os.path.join(live, "by-hand.txt"), "w") as f:
             f.write("not the Hub's")
         open(os.path.join(self.s.tmp, "body-leftover"), "w").close()
-        self.s.db.close()
+        self.s.close()
         self.s = store.Store(self.data)
         self.assertTrue(os.path.samefile(os.path.join(live, "a.ics"), self.s.history_path("tasks", e2)))
         self.assertFalse(os.path.exists(os.path.join(live, "b.ics")))
