@@ -1,0 +1,141 @@
+# Nightdrive Hub protocol, version 1
+
+The Hub carries an app's files between devices. It is a go-between, not the only copy: every device keeps a full copy
+of its own and reads that, and the Hub only tells each device what changed and keeps every version. Conflicts are
+settled by the clients, by each app's own rule; the Hub only refuses a write that was made without seeing the latest
+version.
+
+This file and the shared cases in `tests/cases/` are the contract: the Python server, the Nightdrive client and the iOS
+app follow them, and each runs the cases.
+
+## Terms
+
+- **Collection**: one app's files, e.g. `tasks`. Its name is 1–32 characters of `a-z`, `0-9` and `-`, starting with a
+  letter or digit. A collection exists once a file is written to it.
+- **Path**: a file's place in its collection, `/`-separated, e.g. `personal/2f1c….ics`. Rules (`tests/cases/names.json`):
+  - UTF-8 in Unicode NFC. A path in another form is refused, not converted: iOS and macOS may hand a client
+    decomposed names (NFD), and two forms of one name would be two files.
+  - Segments are not empty and don't start with `.`, which also rules out `.` and `..` and leaves out hidden files
+    (`.DS_Store`).
+  - No control characters (U+0000–U+001F, U+007F) and no `\`.
+  - At most 255 bytes a segment and 1024 bytes in all.
+  - A path can't be a file and a folder at once: writing `a` while `a/b` is a live file, or `a/b` while `a` is, is
+    refused (`path_clash`).
+  - Known limit: two paths that differ only by case are two files here but one on iOS. Notes deals with that
+    (Hub 6).
+- **Version**: a number the Hub gives each write and each deletion, one counter for the whole Hub, so it only grows.
+  Clients never compare their own clocks. `0` means "no such file".
+- **Hash**: the content's SHA-256, lowercase hex.
+- **Tombstone**: what a deletion leaves: the path, a version of its own and `deleted: true`. A file missing from the Hub
+  never means a client should delete its own copy; only a tombstone does.
+
+## Requests
+
+Everything is under `/v1`. Answers in JSON have `Content-Type: application/json`. Every answer carries
+`Hub-Server: <uuid>` (see Info).
+
+A path in a URL is percent-encoded segment by segment, as URLs are (`My%20note.md`).
+
+### Info: `GET /v1/info`
+
+```json
+{"name": "Nightdrive Hub", "protocol": 1, "server": "6f0c…-…"}
+```
+
+`server` is this Hub's id, made when its data folder is first used. A client that finds a different one is talking to
+a new Hub (the old one was lost or replaced): it starts over, sending all it has and deleting nothing (Hub 5).
+
+### Collections: `GET /v1/collections`
+
+```json
+{"collections": [{"name": "tasks", "version": 42, "files": 17}]}
+```
+
+`version` is the newest version in the collection, `files` the count of live (not deleted) files.
+
+### Changes: `GET /v1/c/<collection>/changes?since=N&limit=M`
+
+What changed after version `N` (default 0: everything), oldest first, one entry per path with its state now:
+
+```json
+{"changes": [{"path": "a.ics", "version": 7, "hash": "…", "size": 120, "deleted": false},
+             {"path": "b.ics", "version": 9, "hash": null, "size": 0, "deleted": true}],
+ "cursor": 9, "more": false}
+```
+
+The client keeps `cursor` and passes it as `since` next time. When `more` is true there are more, so it asks again
+right away. `limit` is 1–5000, default 1000. A collection that doesn't exist answers an empty list with `cursor` equal
+to `since`.
+
+Because every write is made one at a time, a version is never seen before a smaller one in the same collection: a
+client that saw version 9 has seen everything up to 9.
+
+### Read a file: `GET /v1/c/<collection>/files/<path>`
+
+- `200`: the content, `Content-Type: application/octet-stream`, with `Hub-Version` and `Hub-Hash`.
+- `410`: the file was deleted. `Hub-Version` is the tombstone's, `Hub-Deleted: 1`, and the body is empty.
+- `404`: never existed.
+
+### Write a file: `PUT /v1/c/<collection>/files/<path>?base=N`
+
+The body is the whole new content (`Content-Length` required, at most 64 MiB). `base` is the version the client last
+saw of this path: `0` for a new file, a tombstone's version to bring a deleted file back. It is required: there is no
+blind overwrite. A client may send `Hub-Hash` (the body's hash) and the Hub refuses a body that doesn't match it.
+
+- `200` `{"version": 12, "hash": "…", "size": 120, "changed": true}`: written.
+- `200` with `"changed": false` and the current version: the content is already the Hub's live content, whatever
+  `base` was. So sending the same thing twice is harmless (a retry after an answer that got lost), and two devices that
+  hold the same file don't conflict.
+- `409`: `base` isn't the current version: someone else wrote or deleted it first. The answer is the current state
+  exactly as a read gives it (content, `Hub-Version`, `Hub-Hash`, or `Hub-Deleted: 1` and an empty body;
+  `Hub-Version: 0` and an empty body when the Hub has no such file, e.g. a new Hub), so the client can merge without
+  asking again, and then writes the result with `base` set to that version.
+
+### Delete a file: `DELETE /v1/c/<collection>/files/<path>?base=N`
+
+Leaves a tombstone. `base` works as for a write, so a deletion never wins over an edit it hadn't seen.
+
+- `200` `{"version": 13, "changed": true}`: deleted. `changed: false`: it was already deleted.
+- `409`: as for a write.
+- `404`: there is no such file.
+
+The Hub forgets nothing: the old content stays in its history.
+
+### Errors
+
+Other failures answer `{"error": "<code>", "message": "…"}`:
+
+| Status | `error` | When |
+| --- | --- | --- |
+| 400 | `bad_name` | the collection or path breaks the rules above |
+| 400 | `bad_request` | `base`, `since` or `limit` missing or not a number, or a hash that doesn't match |
+| 400 | `path_clash` | the path would be a file and a folder at once |
+| 403 | `forbidden` | not the Hub's own user (Access) |
+| 404 | `not_found` | no such file, or no such request |
+| 405 | `method` | a method the path doesn't take |
+| 411 | `length_required` | a write without `Content-Length` |
+| 413 | `too_large` | a body over 64 MiB |
+
+## Access
+
+The Hub is for one person's devices.
+
+- **Tailnet** (the real one): the Hub listens on a Unix socket, which only `tailscaled` (root) may use, and
+  `tailscale serve` passes HTTPS from the person's Tailscale network to it. `tailscale serve` sets
+  `Tailscale-User-Login` itself, so it can be trusted, and only the Hub machine's own Tailscale user gets in (or the
+  login given with `--owner`, for a machine that is tagged and has no user). A request without a login is refused.
+- **Local** (development and tests): the Hub listens on `127.0.0.1:PORT` and lets in requests whose `Host` is its own,
+  so a web page can't reach it through a rebound name. Any user of that computer can, so it is not for a shared
+  machine.
+
+## On the Hub's disk
+
+```
+DATA/hub.db                      versions and history (SQLite)
+DATA/<collection>/files/<path>   each live file as it is, to read or back up without the Hub
+DATA/<collection>/history/<version>-<name>   every version ever written
+```
+
+A live file and its newest history entry are the same file on disk (a hard link), so the copy costs no space. The
+Hub reads from `history/`, which never changes, so a read never gets content from a write that is half done. `files/`
+is a view: don't edit it by hand (`hub doctor` will find such edits, Hub 5).

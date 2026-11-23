@@ -1,0 +1,80 @@
+{"about": "Each scenario runs against a new, empty Hub; docs/protocol.md explains the rules. expect.json is a subset to match; a header that is null must be absent.",
+ "scenarios": [
+  {"name": "Write, read and update with the right base", "steps": [
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=0", "body": "one"}, "expect": {"status": 200, "json": {"version": 1, "hash": "7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed", "size": 3, "changed": true}}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/files/a.ics"}, "expect": {"status": 200, "headers": {"Hub-Version": "1", "Hub-Hash": "7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed", "Hub-Deleted": null}, "body": "one"}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=1", "body": "two"}, "expect": {"status": 200, "json": {"version": 2, "changed": true}}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/files/a.ics"}, "expect": {"status": 200, "headers": {"Hub-Version": "2", "Hub-Hash": "3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3", "Hub-Deleted": null}, "body": "two"}}
+  ]},
+  {"name": "Two clients write the same file from the same base: the second gets 409 and the first's content", "steps": [
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=0", "body": "base"}, "expect": {"status": 200}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=1", "body": "from laptop"}, "expect": {"status": 200, "json": {"version": 2, "changed": true}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=1", "body": "from phone"}, "expect": {"status": 409, "headers": {"Hub-Version": "2", "Hub-Hash": "bd1d54cb50338347e2414c3b543cadc3952a3457327a90d6b05b8d2f564faaa2", "Hub-Deleted": null}, "body": "from laptop"}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=2", "body": "merged"}, "expect": {"status": 200, "json": {"version": 3, "changed": true}}}
+  ]},
+  {"name": "The same content again is no change, whatever the base", "steps": [
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=0", "body": "one"}, "expect": {"status": 200}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=0", "body": "one"}, "expect": {"status": 200, "json": {"version": 1, "changed": false}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=7", "body": "one"}, "expect": {"status": 200, "json": {"version": 1, "changed": false}}}
+  ]},
+  {"name": "A deletion leaves a tombstone and never wins over an edit it hadn't seen", "steps": [
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=0", "body": "one"}, "expect": {"status": 200}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=1", "body": "edited"}, "expect": {"status": 200}},
+   {"request": {"method": "DELETE", "url": "/v1/c/tasks/files/a.ics?base=1"}, "expect": {"status": 409, "headers": {"Hub-Version": "2", "Hub-Hash": "1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618", "Hub-Deleted": null}, "body": "edited"}},
+   {"request": {"method": "DELETE", "url": "/v1/c/tasks/files/a.ics?base=2"}, "expect": {"status": 200, "json": {"version": 3, "changed": true}}},
+   {"request": {"method": "DELETE", "url": "/v1/c/tasks/files/a.ics?base=2"}, "expect": {"status": 200, "json": {"version": 3, "changed": false}}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/files/a.ics"}, "expect": {"status": 410, "headers": {"Hub-Version": "3", "Hub-Deleted": "1"}, "body": ""}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/changes?since=0"}, "expect": {"status": 200, "json": {"changes": [{"path": "a.ics", "version": 3, "hash": null, "size": 0, "deleted": true}], "cursor": 3, "more": false}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=0", "body": "new"}, "expect": {"status": 409, "headers": {"Hub-Version": "3", "Hub-Deleted": "1"}, "body": ""}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=3", "body": "back"}, "expect": {"status": 200, "json": {"version": 4, "changed": true}}}
+  ]},
+  {"name": "Files that don't exist", "steps": [
+   {"request": {"method": "GET", "url": "/v1/c/tasks/files/none.ics"}, "expect": {"status": 404, "json": {"error": "not_found"}}},
+   {"request": {"method": "DELETE", "url": "/v1/c/tasks/files/none.ics?base=0"}, "expect": {"status": 404, "json": {"error": "not_found"}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/none.ics?base=5", "body": "x"}, "expect": {"status": 409, "headers": {"Hub-Version": "0", "Hub-Deleted": null}, "body": ""}}
+  ]},
+  {"name": "Changes, oldest first, in pages", "steps": [
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=0", "body": "a"}, "expect": {"status": 200}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/b.ics?base=0", "body": "b"}, "expect": {"status": 200}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/c.ics?base=0", "body": "c"}, "expect": {"status": 200}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=1", "body": "a2"}, "expect": {"status": 200}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/changes?since=0&limit=2"}, "expect": {"status": 200, "json": {"changes": [{"path": "b.ics", "version": 2, "hash": "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d", "size": 1, "deleted": false}, {"path": "c.ics", "version": 3, "hash": "2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6", "size": 1, "deleted": false}], "cursor": 3, "more": true}}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/changes?since=3&limit=2"}, "expect": {"status": 200, "json": {"changes": [{"path": "a.ics", "version": 4, "hash": "2c3a4249d77070058649dbd822dcaf7957586fce428cfb2ca88b94741eda8b07", "size": 2, "deleted": false}], "cursor": 4, "more": false}}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/changes?since=4"}, "expect": {"status": 200, "json": {"changes": [], "cursor": 4, "more": false}}},
+   {"request": {"method": "GET", "url": "/v1/c/notes/changes?since=0"}, "expect": {"status": 200, "json": {"changes": [], "cursor": 0, "more": false}}}
+  ]},
+  {"name": "A path can't be a file and a folder at once", "steps": [
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/list/x.ics?base=0", "body": "x"}, "expect": {"status": 200}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/list?base=0", "body": "file"}, "expect": {"status": 400, "json": {"error": "path_clash"}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/list/x.ics/y?base=0", "body": "y"}, "expect": {"status": 400, "json": {"error": "path_clash"}}},
+   {"request": {"method": "DELETE", "url": "/v1/c/tasks/files/list/x.ics?base=1"}, "expect": {"status": 200}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/list?base=0", "body": "file now"}, "expect": {"status": 200, "json": {"changed": true}}}
+  ]},
+  {"name": "Names in URLs", "steps": [
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/My%20list/Caf%C3%A9.md?base=0", "body": "nfc"}, "expect": {"status": 200, "json": {"version": 1}}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/files/My%20list/Caf%C3%A9.md"}, "expect": {"status": 200, "headers": {"Hub-Version": "1", "Hub-Hash": "8c8a7a3c5ef6f3ecc78042144c3744a4ac87b52477d2ee847c78cf0e5d422a25", "Hub-Deleted": null}, "body": "nfc"}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/Cafe%CC%81.md?base=0", "body": "nfd"}, "expect": {"status": 400, "json": {"error": "bad_name"}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/%2E%2E/escape?base=0", "body": "x"}, "expect": {"status": 400, "json": {"error": "bad_name"}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/.hidden?base=0", "body": "x"}, "expect": {"status": 400, "json": {"error": "bad_name"}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a%5Cb?base=0", "body": "x"}, "expect": {"status": 400, "json": {"error": "bad_name"}}},
+   {"request": {"method": "PUT", "url": "/v1/c/Tasks/files/a.ics?base=0", "body": "x"}, "expect": {"status": 400, "json": {"error": "bad_name"}}}
+  ]},
+  {"name": "Requests that are refused", "steps": [
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics", "body": "no base"}, "expect": {"status": 400, "json": {"error": "bad_request"}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=x", "body": "x"}, "expect": {"status": 400, "json": {"error": "bad_request"}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=0", "body": "body", "headers": {"Hub-Hash": "f41f3fa625ff120ddca7ef456bf66371ecea23c129f4e4c32367101edb516cf8"}}, "expect": {"status": 400, "json": {"error": "bad_request"}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=0", "body": "body", "headers": {"Hub-Hash": "230d8358dc8e8890b4c58deeb62912ee2f20357ae92a5cc861b98e68fe31acb5"}}, "expect": {"status": 200, "json": {"version": 1}}},
+   {"request": {"method": "PUT", "url": "/v1/info", "body": "x"}, "expect": {"status": 405, "json": {"error": "method"}}},
+   {"request": {"method": "POST", "url": "/v1/c/tasks/files/a.ics?base=1", "body": "x"}, "expect": {"status": 405, "json": {"error": "method"}}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/files/a.ics"}, "expect": {"status": 200, "body": "body"}},
+   {"request": {"method": "GET", "url": "/v1/nothing"}, "expect": {"status": 404, "json": {"error": "not_found"}}}
+  ]},
+  {"name": "Info and collections", "steps": [
+   {"request": {"method": "GET", "url": "/v1/info"}, "expect": {"status": 200, "json": {"name": "Nightdrive Hub", "protocol": 1}}},
+   {"request": {"method": "GET", "url": "/v1/collections"}, "expect": {"status": 200, "json": {"collections": []}}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=0", "body": "a"}, "expect": {"status": 200}},
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/b.ics?base=0", "body": "b"}, "expect": {"status": 200}},
+   {"request": {"method": "DELETE", "url": "/v1/c/tasks/files/b.ics?base=2"}, "expect": {"status": 200}},
+   {"request": {"method": "GET", "url": "/v1/collections"}, "expect": {"status": 200, "json": {"collections": [{"name": "tasks", "version": 3, "files": 1}]}}}
+  ]}
+]}

@@ -1,0 +1,293 @@
+"""The Hub's files and their versions (protocol.md › On the Hub's disk).
+
+Each version is written once into history/ and never changed; the live file in files/ is a hard link to its newest
+version, a plain file anyone can read or back up. The versions themselves are in SQLite (hub.db).
+
+A write goes: body to .tmp (fsync) -> hard link into history/ -> commit the version -> move the .tmp into files/.
+A crash before the commit leaves a stray history file and nothing else; one after it leaves files/ a step behind,
+which settle() puts right on the next start. Reads come from history/, so they never see a write that is half done.
+
+Every write and deletion holds one lock and one SQLite write transaction, so versions are committed in order: a client
+that has seen version 9 of a collection has seen everything below it (protocol.md › Changes).
+"""
+import collections
+import hashlib
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+import uuid
+
+from . import names
+
+CHUNK = 64 * 1024
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS files (
+    collection TEXT NOT NULL, path TEXT NOT NULL, version INTEGER NOT NULL,
+    hash TEXT, size INTEGER NOT NULL, deleted INTEGER NOT NULL,
+    PRIMARY KEY (collection, path));
+CREATE INDEX IF NOT EXISTS files_by_version ON files (collection, version);
+CREATE TABLE IF NOT EXISTS history (
+    version INTEGER PRIMARY KEY, collection TEXT NOT NULL, path TEXT NOT NULL,
+    hash TEXT, size INTEGER NOT NULL, deleted INTEGER NOT NULL, at REAL NOT NULL);
+"""
+
+Entry = collections.namedtuple("Entry", "path version hash size deleted")
+Upload = collections.namedtuple("Upload", "tmp hash size")
+
+
+class Conflict(Exception):
+    """The base version isn't the current one. `entry` is the current state, None when the Hub has no such file."""
+
+    def __init__(self, entry):
+        super().__init__("conflict")
+        self.entry = entry
+
+
+class Clash(Exception):
+    """The path would be a file and a folder at once."""
+
+
+class BadUpload(ValueError):
+    """The body ended early or doesn't match the hash the client gave."""
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _entry(row):
+    return Entry(row[0], row[1], row[2], row[3], bool(row[4])) if row else None
+
+
+class Store:
+    def __init__(self, data):
+        self.data = os.path.abspath(data)
+        os.makedirs(self.data, mode=0o700, exist_ok=True)
+        self.tmp = os.path.join(self.data, ".tmp")
+        os.makedirs(self.tmp, exist_ok=True)
+        for leftover in os.listdir(self.tmp):     # bodies of requests a stop cut short
+            os.unlink(os.path.join(self.tmp, leftover))
+        self.lock = threading.Lock()
+        # One connection behind the lock: the Hub serves one person, and one writer at a time is what keeps versions
+        # in order anyway. isolation_level=None so the transactions below are exactly the ones written.
+        self.db = sqlite3.connect(os.path.join(self.data, "hub.db"), check_same_thread=False, isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")      # a version a client was told about survives a power cut
+        self.db.executescript(SCHEMA)
+        self.server_id = self._server_id()
+        self.settle()
+
+    def _server_id(self):
+        row = self.db.execute("SELECT value FROM meta WHERE key = 'server'").fetchone()
+        if row:
+            return row[0]
+        sid = str(uuid.uuid4())
+        self.db.execute("INSERT INTO meta (key, value) VALUES ('server', ?)", (sid,))
+        return sid
+
+    # Paths on disk
+
+    def file_path(self, coll, path):
+        return os.path.join(self.data, coll, "files", *path.split("/"))
+
+    def history_path(self, coll, entry):
+        return os.path.join(self.data, coll, "history", names.history_name(entry.version, entry.path))
+
+    content_path = history_path     # what a read sends: the version's own file, which never changes
+
+    # Reading
+
+    def get(self, coll, path):
+        with self.lock:
+            return _entry(self.db.execute(
+                "SELECT path, version, hash, size, deleted FROM files WHERE collection = ? AND path = ?",
+                (coll, path)).fetchone())
+
+    def changes(self, coll, since, limit):
+        """(entries, cursor, more): the paths changed after `since`, oldest first, each with its state now."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT path, version, hash, size, deleted FROM files WHERE collection = ? AND version > ? "
+                "ORDER BY version LIMIT ?", (coll, since, limit + 1)).fetchall()
+        entries = [_entry(r) for r in rows[:limit]]
+        return entries, (entries[-1].version if entries else since), len(rows) > limit
+
+    def collections(self):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT collection, MAX(version), SUM(deleted = 0) FROM files GROUP BY collection ORDER BY collection"
+            ).fetchall()
+        return [{"name": r[0], "version": r[1], "files": r[2]} for r in rows]
+
+    # Writing
+
+    def receive(self, stream, length, expect_hash=None):
+        """Read a body of `length` bytes into .tmp, hashing it on the way. Done before taking the lock, so a slow
+        upload doesn't hold up everyone else."""
+        fd, tmp = _mkstemp(self.tmp)
+        h = hashlib.sha256()
+        try:
+            with os.fdopen(fd, "wb") as f:
+                left = length
+                while left > 0:
+                    chunk = stream.read(min(CHUNK, left))
+                    if not chunk:
+                        raise BadUpload("The body ended before Content-Length")
+                    h.update(chunk)
+                    f.write(chunk)
+                    left -= len(chunk)
+                f.flush()
+                os.fsync(f.fileno())
+            digest = h.hexdigest()
+            if expect_hash is not None and expect_hash.lower() != digest:
+                raise BadUpload("The body doesn't match Hub-Hash")
+            return Upload(tmp, digest, length)
+        except BaseException:
+            _unlink(tmp)
+            raise
+
+    def put(self, coll, path, base, upload):
+        """(entry, changed). Raises Conflict or Clash; the upload's .tmp is used or removed either way."""
+        try:
+            with self.lock:
+                return self._put(coll, path, base, upload)
+        finally:
+            _unlink(upload.tmp)     # gone already when it became the live file
+
+    def _put(self, coll, path, base, upload):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._current(coll, path)
+            if cur and not cur.deleted and cur.hash == upload.hash:
+                self.db.execute("ROLLBACK")
+                return cur, False       # already the live content: a retry, or the same file from another device
+            if base != (cur.version if cur else 0):
+                raise Conflict(cur)
+            self._check_clash(coll, path)
+            entry = Entry(path, self._next_version(), upload.hash, upload.size, False)
+            hist = self.history_path(coll, entry)
+            os.makedirs(os.path.dirname(hist), exist_ok=True)
+            _unlink(hist)       # a stray from a stop before an earlier commit: that version was never given out
+            os.link(upload.tmp, hist)
+            try:
+                self._record(coll, entry)
+                self.db.execute("COMMIT")
+            except BaseException:
+                _unlink(hist)
+                raise
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+        fsync_dir(os.path.dirname(hist))
+        self._show(coll, path, upload.tmp)
+        return entry, True
+
+    def delete(self, coll, path, base):
+        """(entry, changed): a tombstone. Raises Conflict, or KeyError when there is no such file."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._current(coll, path)
+                if cur is None:
+                    raise KeyError(path)
+                if cur.deleted:
+                    self.db.execute("ROLLBACK")
+                    return cur, False
+                if base != cur.version:
+                    raise Conflict(cur)
+                entry = Entry(path, self._next_version(), None, 0, True)
+                self._record(coll, entry)
+                self.db.execute("COMMIT")
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
+                raise
+            self._hide(coll, path)
+            return entry, True
+
+    def _current(self, coll, path):
+        return _entry(self.db.execute(
+            "SELECT path, version, hash, size, deleted FROM files WHERE collection = ? AND path = ?",
+            (coll, path)).fetchone())
+
+    def _next_version(self):
+        return (self.db.execute("SELECT MAX(version) FROM history").fetchone()[0] or 0) + 1
+
+    def _check_clash(self, coll, path):
+        live = "SELECT 1 FROM files WHERE collection = ? AND deleted = 0 AND "
+        for folder in names.parents(path):
+            if self.db.execute(live + "path = ?", (coll, folder)).fetchone():
+                raise Clash("'%s' is a file" % folder)
+        prefix = path + "/"
+        if self.db.execute(live + "substr(path, 1, ?) = ? LIMIT 1", (coll, len(prefix), prefix)).fetchone():
+            raise Clash("'%s' is a folder" % path)
+
+    def _record(self, coll, e):
+        self.db.execute(
+            "INSERT INTO history (version, collection, path, hash, size, deleted, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (e.version, coll, e.path, e.hash, e.size, int(e.deleted), time.time()))
+        self.db.execute(
+            "INSERT OR REPLACE INTO files (collection, path, version, hash, size, deleted) VALUES (?, ?, ?, ?, ?, ?)",
+            (coll, e.path, e.version, e.hash, e.size, int(e.deleted)))
+
+    # The files/ view
+
+    def _show(self, coll, path, src):
+        """Move `src` (a link to the version in history/) into files/ in one rename."""
+        dest = self.file_path(coll, path)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        os.replace(src, dest)
+        fsync_dir(os.path.dirname(dest))
+
+    def _hide(self, coll, path):
+        dest = self.file_path(coll, path)
+        _unlink(dest)
+        self._prune(coll, os.path.dirname(dest))
+
+    def _prune(self, coll, folder):
+        """Remove folders a deletion left empty, so the same name can be a file later."""
+        top = os.path.join(self.data, coll, "files")
+        while folder != top and folder.startswith(top + os.sep):
+            try:
+                os.rmdir(folder)
+            except OSError:
+                return      # not empty
+            folder = os.path.dirname(folder)
+
+    def settle(self):
+        """Bring files/ in line with the versions after a stop between a commit and its rename."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT collection, path, version, hash, size, deleted FROM files").fetchall()
+            for row in rows:
+                coll, e = row[0], _entry(row[1:])
+                dest = self.file_path(coll, e.path)
+                if e.deleted:
+                    # Only a file history also has goes: anything else was put there by hand, and stays.
+                    if os.path.isfile(dest) and os.stat(dest).st_nlink > 1:
+                        self._hide(coll, e.path)
+                    continue
+                hist = self.history_path(coll, e)
+                if not (os.path.exists(dest) and os.path.samefile(dest, hist)):
+                    tmp = os.path.join(self.tmp, "settle-" + uuid.uuid4().hex)
+                    os.link(hist, tmp)
+                    self._show(coll, e.path, tmp)
+
+
+def _mkstemp(folder):
+    return tempfile.mkstemp(dir=folder, prefix="body-")
+
+
+def _unlink(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
