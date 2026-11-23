@@ -199,6 +199,13 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"version": entry.version, "hash": entry.hash, "size": entry.size, "changed": changed})
 
 
+class LocalHandler(Handler):
+    # An answer is written in two pieces (headers, then body). On TCP, Nagle holds the second back until the first is
+    # ACKed, and the client delays that ACK: 40 ms on every request of a kept-alive connection. Only for TCP: a Unix
+    # socket has no Nagle, and setting TCP_NODELAY on one fails.
+    disable_nagle_algorithm = True
+
+
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -214,7 +221,8 @@ class SocketServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 def make_server(store, access, port=None, sock=None):
     """A server on 127.0.0.1:port (access.Local) or on the Unix socket `sock` (access.Tailnet)."""
-    handler = type("HubHandler", (Handler,), {"store": store, "access": access})
+    base = Handler if sock else LocalHandler
+    handler = type("HubHandler", (base,), {"store": store, "access": access})
     if sock is None:
         return LocalServer(("127.0.0.1", port), handler)
     old = os.umask(0o177)       # the socket rw for its user alone; root (tailscaled) gets in regardless

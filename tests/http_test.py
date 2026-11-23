@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import socket
+import time
 import unittest
 from unittest import mock
 
@@ -35,6 +36,19 @@ class HttpTest(unittest.TestCase):
             c.request("GET", "/v1/c/tasks/changes", headers=self.host)
             r = c.getresponse()
             self.assertEqual(json.loads(r.read())["cursor"], 5)
+        finally:
+            c.close()
+
+    def test_kept_alive_requests_dont_wait_for_delayed_acks(self):
+        # With Nagle on, each answer's body waited ~40 ms for the client's delayed ACK: 20 requests took 0.8 s
+        self.assertTrue(self.hub.server.RequestHandlerClass.disable_nagle_algorithm)
+        c = self.conn()
+        try:
+            start = time.monotonic()
+            for i in range(20):
+                c.request("PUT", "/v1/c/tasks/files/%d.ics?base=0" % i, body=b"x", headers=self.host)
+                c.getresponse().read()
+            self.assertLess(time.monotonic() - start, 0.5)
         finally:
             c.close()
 

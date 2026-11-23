@@ -9,7 +9,21 @@ with Python 3.9 or newer and nothing else, Nightdrive or not.
   `tests/cases/`, it is the contract every client follows.
 - The client (`nightdrive hub join | sync | status`) is in Nightdrive's dotfiles.
 
-## Run it
+## Install it
+
+On the machine that will be the Hub, as its own user (not root), from a checkout:
+
+```sh
+./install-server.sh            # --dry-run shows what it would do; run it again any time, it does only what's missing
+./install-server.sh --uninstall   # all but the data folder
+```
+
+It makes `~/nightdrive-hub` (700), a systemd user service on a Unix socket and `tailscale serve` on HTTPS port 8470
+(`--port`; 443 is often a web server's already), then prints the address for `nightdrive hub join`. Two things need
+sudo once, and it prints them when they're missing: `loginctl enable-linger` (the Hub runs while you're logged out) and
+`tailscale serve` (Tailscale lets only root serve a Unix socket). It stops rather than take a port something else uses.
+
+## Run it by hand
 
 ```sh
 python3 -m hub serve --data ~/nightdrive-hub --port 8470     # 127.0.0.1 only: development and tests
