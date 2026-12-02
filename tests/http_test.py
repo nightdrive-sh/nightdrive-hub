@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import socket
+import threading
 import time
 import unittest
 from unittest import mock
@@ -87,6 +88,47 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.hub.json("GET", "/v1/c/tasks/changes?limit=0")[0], 400)
         self.assertEqual(self.hub.json("GET", "/v1/c/tasks/changes?limit=5001")[0], 400)
         self.assertEqual(self.hub.json("GET", "/v1/c/tasks/changes?since=-1")[0], 400)
+
+    def test_waiting_changes_answer_when_a_write_comes(self):
+        # Another device's write reaches a waiting request at once, not at the end of its wait
+        self.hub.json("PUT", "/v1/c/tasks/files/a.ics?base=0", "a")
+        got = {}
+
+        def wait():
+            start = time.monotonic()
+            got["reply"] = self.hub.json("GET", "/v1/c/tasks/changes?since=1&wait=8")[1]
+            got["took"] = time.monotonic() - start
+        t = threading.Thread(target=wait)
+        t.start()
+        time.sleep(0.3)
+        self.hub.json("PUT", "/v1/c/notes/files/n.md?base=0", "elsewhere")     # wakes it, but isn't its news
+        time.sleep(0.3)
+        self.assertTrue(t.is_alive())
+        self.hub.json("PUT", "/v1/c/tasks/files/b.ics?base=0", "b")
+        t.join(5)
+        self.assertEqual([c["path"] for c in got["reply"]["changes"]], ["b.ics"])
+        self.assertEqual(got["reply"]["cursor"], 3)
+        self.assertLess(got["took"], 3)
+
+    def test_waiting_changes_wake_on_a_deletion(self):
+        self.hub.json("PUT", "/v1/c/tasks/files/a.ics?base=0", "a")
+        got = {}
+        t = threading.Thread(target=lambda: got.update(r=self.hub.json("GET", "/v1/c/tasks/changes?since=1&wait=8")))
+        t.start()
+        time.sleep(0.3)
+        self.hub.json("DELETE", "/v1/c/tasks/files/a.ics?base=1")
+        t.join(5)
+        self.assertEqual(got["r"][1]["changes"][0]["deleted"], True)
+
+    def test_waiting_changes_answer_empty_when_the_store_closes(self):
+        got = {}
+        t = threading.Thread(target=lambda: got.update(r=self.hub.json("GET", "/v1/c/tasks/changes?since=0&wait=30")))
+        t.start()
+        time.sleep(0.3)
+        self.hub.store._announce(closing=True)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(got["r"], (200, {"changes": [], "cursor": 0, "more": False}))
 
     def test_file_names_stay_out_of_the_log(self):
         with mock.patch("sys.stderr") as err:

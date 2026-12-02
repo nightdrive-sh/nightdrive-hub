@@ -103,6 +103,17 @@ SCENARIOS = [
         step("GET", "/v1/c/tasks/changes?since=4", None, 200, json={"changes": [], "cursor": 4, "more": False}),
         step("GET", "/v1/c/notes/changes?since=0", None, 200, json={"changes": [], "cursor": 0, "more": False}),
     ]},
+    {"name": "A waiting changes request answers at once when there are changes, and empty after its wait", "steps": [
+        put("a.ics", 0, "a"),
+        step("GET", "/v1/c/tasks/changes?since=0&wait=30", None, 200, json={"changes": [
+            {"path": "a.ics", "version": 1, "hash": h("a"), "size": 1, "deleted": False}],
+            "cursor": 1, "more": False}),
+        step("GET", "/v1/c/tasks/changes?since=1&wait=1", None, 200, json={"changes": [], "cursor": 1,
+                                                                          "more": False}),
+        step("GET", "/v1/c/tasks/changes?since=1&wait=0", None, 200, json={"changes": [], "cursor": 1}),
+        step("GET", "/v1/c/tasks/changes?since=1&wait=56", None, 400, json={"error": "bad_request"}),
+        step("GET", "/v1/c/tasks/changes?since=1&wait=x", None, 400, json={"error": "bad_request"}),
+    ]},
     {"name": "A path can't be a file and a folder at once", "steps": [
         put("list/x.ics", 0, "x"),
         put("list", 0, "file", 400, json={"error": "path_clash"}),

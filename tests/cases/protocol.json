@@ -43,6 +43,14 @@
    {"request": {"method": "GET", "url": "/v1/c/tasks/changes?since=4"}, "expect": {"status": 200, "json": {"changes": [], "cursor": 4, "more": false}}},
    {"request": {"method": "GET", "url": "/v1/c/notes/changes?since=0"}, "expect": {"status": 200, "json": {"changes": [], "cursor": 0, "more": false}}}
   ]},
+  {"name": "A waiting changes request answers at once when there are changes, and empty after its wait", "steps": [
+   {"request": {"method": "PUT", "url": "/v1/c/tasks/files/a.ics?base=0", "body": "a"}, "expect": {"status": 200}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/changes?since=0&wait=30"}, "expect": {"status": 200, "json": {"changes": [{"path": "a.ics", "version": 1, "hash": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb", "size": 1, "deleted": false}], "cursor": 1, "more": false}}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/changes?since=1&wait=1"}, "expect": {"status": 200, "json": {"changes": [], "cursor": 1, "more": false}}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/changes?since=1&wait=0"}, "expect": {"status": 200, "json": {"changes": [], "cursor": 1}}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/changes?since=1&wait=56"}, "expect": {"status": 400, "json": {"error": "bad_request"}}},
+   {"request": {"method": "GET", "url": "/v1/c/tasks/changes?since=1&wait=x"}, "expect": {"status": 400, "json": {"error": "bad_request"}}}
+  ]},
   {"name": "A path can't be a file and a folder at once", "steps": [
    {"request": {"method": "PUT", "url": "/v1/c/tasks/files/list/x.ics?base=0", "body": "x"}, "expect": {"status": 200}},
    {"request": {"method": "PUT", "url": "/v1/c/tasks/files/list?base=0", "body": "file"}, "expect": {"status": 400, "json": {"error": "path_clash"}}},

@@ -15,6 +15,9 @@ from . import names, store as store_mod
 MAX_BODY = 64 * 1024 * 1024     # protocol.md › Write; Recorder's big files go in pieces later (Hub 7)
 DEFAULT_LIMIT = 1000
 MAX_LIMIT = 5000
+# protocol.md › Changes: a changes request may wait this long at most. Under a minute, so no proxy on the way
+# (tailscale serve, a phone's network) takes the quiet connection for a dead one first.
+MAX_WAIT = 55
 FILE_PREFIX = "/v1/c/"
 
 
@@ -143,7 +146,11 @@ class Handler(BaseHTTPRequestHandler):
     def _changes(self, coll, query):
         since = _int(query, "since", default=0)
         limit = _int(query, "limit", default=DEFAULT_LIMIT, low=1, high=MAX_LIMIT)
-        entries, cursor, more = self.store.changes(coll, since, limit)
+        wait = _int(query, "wait", default=0, high=MAX_WAIT)
+        if wait:
+            entries, cursor, more = self.store.wait_changes(coll, since, limit, wait)
+        else:
+            entries, cursor, more = self.store.changes(coll, since, limit)
         self._json(200, {"changes": [{"path": e.path, "version": e.version, "hash": e.hash, "size": e.size,
                                       "deleted": e.deleted} for e in entries],
                          "cursor": cursor, "more": more})

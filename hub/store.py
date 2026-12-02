@@ -110,6 +110,11 @@ class Store:
         for leftover in os.listdir(self.tmp):     # bodies of requests a stop cut short
             os.unlink(os.path.join(self.tmp, leftover))
         self.lock = threading.Lock()
+        # A waiting changes request (wait_changes) sleeps on this until a write or deletion commits. `generation`
+        # counts the commits, so a wait never misses one made between its query and its sleep.
+        self.news = threading.Condition(threading.Lock())
+        self.generation = 0
+        self.closing = False
         # One connection behind the lock: the Hub serves one person, and one writer at a time is what keeps versions
         # in order anyway. isolation_level=None so the transactions below are exactly the ones written.
         self.db = connect(self.data)
@@ -117,6 +122,7 @@ class Store:
         self.settle()
 
     def close(self):
+        self._announce(closing=True)    # waiting requests answer now instead of after their wait
         self.db.close()
         if self.held:
             self.held.close()
@@ -157,6 +163,30 @@ class Store:
         entries = [_entry(r) for r in rows[:limit]]
         return entries, (entries[-1].version if entries else since), len(rows) > limit
 
+    def wait_changes(self, coll, since, limit, wait):
+        """changes(), but when there are none yet, sleep up to `wait` seconds for a write or deletion in `coll` and
+        answer as soon as one commits (protocol.md › Changes, wait). A write in another collection wakes it to look
+        again, not to answer."""
+        deadline = time.monotonic() + wait
+        while True:
+            with self.news:
+                seen = self.generation
+            found = self.changes(coll, since, limit)
+            left = deadline - time.monotonic()
+            if found[0] or left <= 0:
+                return found
+            with self.news:
+                if self.generation == seen and not self.closing:
+                    self.news.wait(left)
+                if self.closing:
+                    return [], since, False     # the database is closing: nothing new, ask again elsewhere
+
+    def _announce(self, closing=False):
+        with self.news:
+            self.generation += 1
+            self.closing = self.closing or closing
+            self.news.notify_all()
+
     def collections(self):
         with self.lock:
             rows = self.db.execute(
@@ -195,7 +225,10 @@ class Store:
         """(entry, changed). Raises Conflict or Clash; the upload's .tmp is used or removed either way."""
         try:
             with self.lock:
-                return self._put(coll, path, base, upload)
+                entry, changed = self._put(coll, path, base, upload)
+            if changed:
+                self._announce()
+            return entry, changed
         finally:
             _unlink(upload.tmp)     # gone already when it became the live file
 
@@ -249,7 +282,8 @@ class Store:
                     self.db.execute("ROLLBACK")
                 raise
             self._hide(coll, path)
-            return entry, True
+        self._announce()
+        return entry, True
 
     def _current(self, coll, path):
         return _entry(self.db.execute(

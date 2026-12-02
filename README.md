@@ -64,6 +64,7 @@ curl -X PUT --data-binary 'one' 'http://127.0.0.1:8470/v1/c/tasks/files/a.ics?ba
 curl -X PUT --data-binary 'two' 'http://127.0.0.1:8470/v1/c/tasks/files/a.ics?base=1'   # version 2
 curl -i -X PUT --data-binary 'three' 'http://127.0.0.1:8470/v1/c/tasks/files/a.ics?base=1'   # 409, with "two"
 curl 'http://127.0.0.1:8470/v1/c/tasks/changes?since=0'
+curl 'http://127.0.0.1:8470/v1/c/tasks/changes?since=2&wait=30'   # answers when the next change comes, or in 30 s
 ```
 
 ## Tests

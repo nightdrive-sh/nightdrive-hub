@@ -57,7 +57,7 @@ it can't tell, it keeps both.
 
 `version` is the newest version in the collection, `files` the count of live (not deleted) files.
 
-### Changes: `GET /v1/c/<collection>/changes?since=N&limit=M`
+### Changes: `GET /v1/c/<collection>/changes?since=N&limit=M&wait=S`
 
 What changed after version `N` (default 0: everything), oldest first, one entry per path with its state now:
 
@@ -70,6 +70,13 @@ What changed after version `N` (default 0: everything), oldest first, one entry 
 The client keeps `cursor` and passes it as `since` next time. When `more` is true there are more, so it asks again
 right away. `limit` is 1–5000, default 1000. A collection that doesn't exist answers an empty list with `cursor` equal
 to `since`.
+
+With `wait` (0–55 seconds, default 0: answer at once), a request that finds nothing after `since` waits up to `S`
+seconds and answers as soon as a write or deletion in the collection commits, or with the empty list when the time is
+up. A client keeps one such request open to hear of another device's change within a second, and only asks again when
+it answers: a quiet Hub costs it one request a wait, not one every few seconds. Under a minute, so no proxy or phone
+network on the way takes the quiet connection for a dead one; the client's own timeout should be a little longer than
+`S`.
 
 Because every write is made one at a time, a version is never seen before a smaller one in the same collection: a
 client that saw version 9 has seen everything up to 9.
@@ -112,7 +119,7 @@ Other failures answer `{"error": "<code>", "message": "…"}`:
 | Status | `error` | When |
 | --- | --- | --- |
 | 400 | `bad_name` | the collection or path breaks the rules above |
-| 400 | `bad_request` | `base`, `since` or `limit` missing or not a number, or a hash that doesn't match |
+| 400 | `bad_request` | `base`, `since`, `limit` or `wait` missing or not a number, or a hash that doesn't match |
 | 400 | `path_clash` | the path would be a file and a folder at once |
 | 403 | `forbidden` | not the Hub's own user (Access) |
 | 404 | `not_found` | no such file, or no such request |
