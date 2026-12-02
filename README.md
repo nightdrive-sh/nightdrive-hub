@@ -65,7 +65,11 @@ curl -X PUT --data-binary 'two' 'http://127.0.0.1:8470/v1/c/tasks/files/a.ics?ba
 curl -i -X PUT --data-binary 'three' 'http://127.0.0.1:8470/v1/c/tasks/files/a.ics?base=1'   # 409, with "two"
 curl 'http://127.0.0.1:8470/v1/c/tasks/changes?since=0'
 curl 'http://127.0.0.1:8470/v1/c/tasks/changes?since=2&wait=30'   # answers when the next change comes, or in 30 s
+curl -H 'Range: bytes=1-' 'http://127.0.0.1:8470/v1/c/tasks/files/a.ics'   # 206, "wo": the rest from byte 1
 ```
+
+A big file goes in pieces (protocol.md › Big files): `POST /v1/c/<c>/uploads/<path>` with `Hub-Hash` and `Hub-Size`,
+`PUT /v1/uploads/<id>?offset=K` for each piece of at most 8 MiB, then `POST /v1/uploads/<id>/commit?base=N`.
 
 ## Tests
 
@@ -74,4 +78,5 @@ python3 -m unittest discover -s tests -p '*_test.py'
 ```
 
 One test file per module. `tests/cases/*.json` are the protocol's shared cases, which the iOS client runs too; they
-are written by `tools/make_cases.py`, so change that and run it rather than editing the JSON.
+are written by `tools/make_cases.py` (and `make_big_cases.py`, `make_tasks_cases.py`, `make_inbox_cases.py`), so
+change those and run them rather than editing the JSON.

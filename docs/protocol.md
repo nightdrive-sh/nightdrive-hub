@@ -120,7 +120,7 @@ Leaves a tombstone. `base` works as for a write, so a deletion never wins over a
 
 The Hub forgets nothing: the old content stays in its history.
 
-### Big files: uploads (planned: Nightdrive #4263)
+### Big files: uploads
 
 A recording is hundreds of megabytes: one request for it may take minutes, and a laptop closing its lid or a phone
 losing its network would start it over each time. A file is sent in pieces instead, and an upload that broke off goes
@@ -129,12 +129,13 @@ on from the last piece the Hub has. A client uses this for any file bigger than 
 
 1. **Start**: `POST /v1/c/<collection>/uploads/<path>` with `Hub-Hash` (the whole file's) and `Hub-Size` (its bytes),
    no body. `200` `{"upload": "<id>", "received": R, "size": S, "chunk": C}`. An unfinished upload of the same
-   collection, path and hash is the one answered, with the bytes it already has (`received`), so a client goes on
-   from there without having kept the id. When the Hub already holds content with that hash (a recording renamed:
+   collection, path, hash and size is the one answered, with the bytes it already has (`received`), so a client
+   goes on from there without having kept the id. What arrived of a piece that broke off counts too. When the Hub already holds content with that hash (a recording renamed:
    a write of a new path and a deletion of the old), the upload starts complete: `received` is the size.
 2. **Pieces**: `PUT /v1/uploads/<id>?offset=K` with the bytes from `K` (`Content-Length` required, at most `chunk`).
    `200` `{"received": R}`. `K` must be what the Hub has received: otherwise `409` `{"error": "offset", "received":
-   R}` and nothing is written, and the client goes on from `R`. Past `Hub-Size`: `400` `bad_request`.
+   R}` and nothing is written, and the client goes on from `R`. Past `Hub-Size`: `400` `bad_request`. Over `chunk`:
+   `413` `too_large`, refused before it is read.
 3. **State**: `GET /v1/uploads/<id>`: `{"upload", "collection", "path", "hash", "size", "received"}`.
 4. **Commit**: `POST /v1/uploads/<id>/commit?base=N` makes the upload a write of its path, with `base` as for a
    write, and answers as a write does (`200` with `version`, `hash`, `size`, `changed`). Its `409` has the current
@@ -143,8 +144,10 @@ on from the last piece the Hub has. A client uses this for any file bigger than 
    another base without sending it again. Not all received, or content whose hash isn't `Hub-Hash`: `400`
    `bad_request`, and an upload whose hash is wrong is dropped.
 
-An upload not committed is gone 7 days after its last piece; it is not part of the history and isn't backed up.
-`404` `not_found` answers an upload that is unknown, committed or gone: the client starts it again.
+An upload not committed is gone 7 days after its last piece (or its last start); it is not part of the history and
+isn't backed up. `404` `not_found` answers an upload that is unknown, committed or gone: the client starts it again.
+`tests/cases/big_files.json` holds these rules and Range reads as shared cases (`tools/make_big_cases.py`); their
+steps carry the upload's id from one answer to the next (`"save"`, `{upload}`).
 
 ### Errors
 
@@ -153,10 +156,10 @@ Other failures answer `{"error": "<code>", "message": "…"}`:
 | Status | `error` | When |
 | --- | --- | --- |
 | 400 | `bad_name` | the collection or path breaks the rules above |
-| 400 | `bad_request` | `base`, `since`, `limit` or `wait` missing or not a number, or a hash that doesn't match |
+| 400 | `bad_request` | `base`, `since`, `limit`, `wait`, `offset`, `Hub-Size` or `Hub-Hash` missing or not right, a hash that doesn't match, an upload's piece past its size or a commit before all is received |
 | 400 | `path_clash` | the path would be a file and a folder at once |
 | 403 | `forbidden` | not the Hub's own user (Access) |
-| 404 | `not_found` | no such file, or no such request |
+| 404 | `not_found` | no such file, upload or request |
 | 405 | `method` | a method the path doesn't take |
 | 411 | `length_required` | a write without `Content-Length` |
 | 409 | `offset` | an upload's piece that doesn't start where the Hub's received bytes end |
@@ -230,8 +233,11 @@ DATA/hub.db                      versions and history (SQLite)
 DATA/hub.lock                    held by the running Hub: one Hub per folder (restore, doctor --fix wait for it)
 DATA/<collection>/files/<path>   each live file as it is, to read or back up without the Hub
 DATA/<collection>/history/<version>-<name>   every version ever written
-DATA/uploads/<id>                unfinished uploads (planned, #4263), gone after 7 days
+DATA/.uploads/<id>, <id>.json    unfinished uploads: the bytes received and what they are for; gone after 7 days
 ```
+
+`.uploads` starts with a dot so that no collection can have its name. An upload of content the Hub already keeps is
+a hard link to that version's history file; a committed upload becomes a version the way a whole write does.
 
 A live file and its newest history entry are the same file on disk (a hard link), so the copy costs no space. The
 Hub reads from `history/`, which never changes, so a read never gets content from a write that is half done. `files/`

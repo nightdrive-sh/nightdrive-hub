@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS history (
     hash TEXT, size INTEGER NOT NULL, deleted INTEGER NOT NULL, at REAL NOT NULL,
     pruned INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS history_by_path ON history (collection, path, version);
+CREATE INDEX IF NOT EXISTS history_by_hash ON history (hash);
 """
 # Added after the first Hubs were made: (table, column, its definition), put in by Store() where missing
 COLUMNS = [("history", "pruned", "INTEGER NOT NULL DEFAULT 0")]
@@ -186,6 +187,19 @@ class Store:
             self.generation += 1
             self.closing = self.closing or closing
             self.news.notify_all()
+
+    def known(self, hash_, size):
+        """The history file of a version with this content the Hub still keeps, or None (uploads.py: an upload of
+        content the Hub has starts complete)."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT version, collection, path FROM history WHERE hash = ? AND size = ? AND deleted = 0 "
+                "AND pruned = 0 ORDER BY version DESC LIMIT 5", (hash_, size)).fetchall()
+        for version, coll, path in rows:
+            hist = os.path.join(self.data, coll, "history", names.history_name(version, path))
+            if os.path.isfile(hist):
+                return hist
+        return None
 
     def collections(self):
         with self.lock:

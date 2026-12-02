@@ -1,32 +1,36 @@
 """The Hub's HTTP requests (protocol.md › Requests): routes, answers and the two kinds of server (access.py).
+Big files' uploads are in uploads.py, their requests here too.
 
 HTTP/1.1 with keep-alive, because a sync is many small requests in a row. Every answer has a Content-Length, and an
 answer given before the body was read closes the connection, so the unread body can't be taken for the next request.
 """
 import json
 import os
+import re
 import socket
 import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import names, store as store_mod
+from . import names, store as store_mod, uploads as uploads_mod
 
-MAX_BODY = 64 * 1024 * 1024     # protocol.md › Write; Recorder's big files go in pieces later (Hub 7)
+MAX_BODY = 64 * 1024 * 1024     # protocol.md › Write; a bigger file goes in pieces (Big files)
 DEFAULT_LIMIT = 1000
 MAX_LIMIT = 5000
 # protocol.md › Changes: a changes request may wait this long at most. Under a minute, so no proxy on the way
 # (tailscale serve, a phone's network) takes the quiet connection for a dead one first.
 MAX_WAIT = 55
 FILE_PREFIX = "/v1/c/"
+UPLOAD_PREFIX = "/v1/uploads/"
+RANGE = re.compile(r"bytes=([0-9]{1,18})-")
 
 
 class Fail(Exception):
     """An answer {"error": code, "message": ...} with this status."""
 
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, **extra):
         super().__init__(message)
-        self.status, self.code, self.message = status, code, message
+        self.status, self.code, self.message, self.extra = status, code, message, extra
 
 
 def _int(query, key, default=None, low=0, high=None):
@@ -48,6 +52,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "NightdriveHub/1"
     store = None        # store.Store, set by make_server
+    uploads = None      # uploads.Uploads of the same store
     access = None       # access.Tailnet or access.Local
 
     def log_message(self, fmt, *args):
@@ -67,21 +72,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")     # a body left unread would be taken for the next request
         self.end_headers()
 
-    def _json(self, status, body):
+    def _json(self, status, body, extra=None):
         data = json.dumps(body).encode()
-        self._head(status, len(data), "application/json")
+        self._head(status, len(data), "application/json", extra)
         self.wfile.write(data)
 
-    def _state(self, status, coll, entry):
-        """A file's state as a read gives it: content and its version, a tombstone, or nothing (version 0)."""
+    def _state(self, status, coll, entry, start=None, body=True):
+        """A file's state as a read gives it: content and its version, a tombstone, or nothing (version 0). With
+        `start`, the content from that byte on (206, Range); without `body`, the headers alone (an upload's 409)."""
         if entry is None:
             return self._head(status, 0, "application/octet-stream", {"Hub-Version": "0"})
         if entry.deleted:
             return self._head(status, 0, "application/octet-stream",
                               {"Hub-Version": str(entry.version), "Hub-Deleted": "1"})
+        hdrs = {"Hub-Version": str(entry.version), "Hub-Hash": entry.hash}
+        if not body:
+            return self._head(status, 0, "application/octet-stream", hdrs)
         with open(self.store.content_path(coll, entry), "rb") as f:
-            self._head(status, entry.size, "application/octet-stream",
-                       {"Hub-Version": str(entry.version), "Hub-Hash": entry.hash})
+            if start is not None:
+                hdrs["Content-Range"] = "bytes %d-%d/%d" % (start, entry.size - 1, entry.size)
+                f.seek(start)
+            self._head(status, entry.size - (start or 0), "application/octet-stream", hdrs)
             while True:
                 chunk = f.read(store_mod.CHUNK)
                 if not chunk:
@@ -113,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Fail(403, "forbidden", "Only the Hub's own user")
             self._route(method)
         except Fail as e:
-            self._json(e.status, {"error": e.code, "message": e.message})
+            self._json(e.status, dict(e.extra, error=e.code, message=e.message))
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 
@@ -122,7 +133,8 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(url.query)
         if url.path == "/v1/info":
             self._only(method, "GET")
-            return self._json(200, {"name": "Nightdrive Hub", "protocol": 1, "server": self.store.server_id})
+            return self._json(200, {"name": "Nightdrive Hub", "protocol": 1, "server": self.store.server_id,
+                                    "uploads": {"chunk": uploads_mod.CHUNK}})
         if url.path == "/v1/collections":
             self._only(method, "GET")
             return self._json(200, {"collections": self.store.collections()})
@@ -137,6 +149,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._changes(coll, query)
             if rest.startswith("files/"):
                 return self._file(method, coll, rest[len("files/"):], query)
+            if rest.startswith("uploads/"):
+                self._only(method, "POST")
+                return self._start(coll, _path(rest[len("uploads/"):]))
+        if url.path.startswith(UPLOAD_PREFIX):
+            return self._upload(method, url.path[len(UPLOAD_PREFIX):], query)
         raise Fail(404, "not_found", "No such request")
 
     def _only(self, method, allowed):
@@ -156,19 +173,23 @@ class Handler(BaseHTTPRequestHandler):
                          "cursor": cursor, "more": more})
 
     def _file(self, method, coll, raw, query):
-        try:
-            path = names.check_path(unquote(raw, errors="strict"))
-        except UnicodeDecodeError:
-            raise Fail(400, "bad_name", "A path is UTF-8")
-        except names.BadName as e:
-            raise Fail(400, "bad_name", str(e))
+        path = _path(raw)
         if method not in ("GET", "PUT", "DELETE"):
             raise Fail(405, "method", "Only GET, PUT and DELETE here")
         if method == "GET":
             entry = self.store.get(coll, path)
             if entry is None:
                 raise Fail(404, "not_found", "No such file")
-            return self._state(410 if entry.deleted else 200, coll, entry)
+            if entry.deleted:
+                return self._state(410, coll, entry)
+            start = _range(self.headers.get("Range"))
+            if start == 0 and entry.size == 0:
+                start = None        # nothing to send from byte 0 on: the whole (empty) file
+            if start is not None and start >= entry.size:
+                return self._json(416, {"error": "range", "message": "The file has %d bytes" % entry.size},
+                                  {"Content-Range": "bytes */%d" % entry.size, "Hub-Version": str(entry.version),
+                                   "Hub-Hash": entry.hash})
+            return self._state(206 if start is not None else 200, coll, entry, start)
         base = _int(query, "base")
         if method == "PUT":
             return self._put(coll, path, base)
@@ -180,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._state(409, coll, c.entry)
         self._json(200, {"version": entry.version, "changed": changed})
 
-    def _put(self, coll, path, base):
+    def _length(self, most, what):
         if "Content-Length" not in self.headers:
             raise Fail(411, "length_required", "Content-Length is needed")
         try:
@@ -189,8 +210,12 @@ class Handler(BaseHTTPRequestHandler):
             raise Fail(400, "bad_request", "Content-Length is a number")
         if length < 0:
             raise Fail(400, "bad_request", "Content-Length is a number")
-        if length > MAX_BODY:
-            raise Fail(413, "too_large", "A file is at most %d bytes" % MAX_BODY)
+        if length > most:
+            raise Fail(413, "too_large", "%s is at most %d bytes" % (what, most))
+        return length
+
+    def _put(self, coll, path, base):
+        length = self._length(MAX_BODY, "A file")
         try:
             upload = self.store.receive(self.rfile, length, self.headers.get("Hub-Hash"))
         except store_mod.BadUpload as e:
@@ -204,6 +229,76 @@ class Handler(BaseHTTPRequestHandler):
         except store_mod.Clash as e:
             raise Fail(400, "path_clash", str(e))
         self._json(200, {"version": entry.version, "hash": entry.hash, "size": entry.size, "changed": changed})
+
+
+    # Big files (protocol.md › Big files)
+
+    def _start(self, coll, path):
+        try:
+            size = int(self.headers.get("Hub-Size", ""))
+        except ValueError:
+            raise Fail(400, "bad_request", "Hub-Size is needed: the file's bytes")
+        try:
+            up = self.uploads.start(coll, path, self.headers.get("Hub-Hash"), size)
+        except uploads_mod.Refused as e:
+            raise Fail(400, "bad_request", str(e))
+        self._json(200, {"upload": up["upload"], "received": up["received"], "size": up["size"],
+                         "chunk": uploads_mod.CHUNK})
+
+    def _upload(self, method, rest, query):
+        up, _, action = rest.partition("/")
+        try:
+            if action == "commit":
+                self._only(method, "POST")
+                base = _int(query, "base")
+                try:
+                    entry, changed = self.uploads.commit(up, base)
+                except store_mod.Conflict as c:
+                    return self._state(409, None, c.entry, body=False)
+                except store_mod.Clash as e:
+                    raise Fail(400, "path_clash", str(e))
+                return self._json(200, {"version": entry.version, "hash": entry.hash, "size": entry.size,
+                                        "changed": changed})
+            if action:
+                raise Fail(404, "not_found", "No such request")
+            if method == "GET":
+                st = self.uploads.state(up)
+                return self._json(200, {k: st[k] for k in ("upload", "collection", "path", "hash", "size",
+                                                           "received")})
+            if method != "PUT":
+                raise Fail(405, "method", "Only GET and PUT here")
+            offset = _int(query, "offset")
+            length = self._length(uploads_mod.CHUNK, "A piece")
+            try:
+                received = self.uploads.piece(up, offset, self.rfile, length)
+            except store_mod.BadUpload as e:
+                self._body_read = True
+                self.close_connection = True
+                raise Fail(400, "bad_request", str(e))
+            self._body_read = True
+            self._json(200, {"received": received})
+        except uploads_mod.Gone:
+            raise Fail(404, "not_found", "No such upload: start it again")
+        except uploads_mod.Offset as e:
+            raise Fail(409, "offset", "The Hub has %d bytes: go on from there" % e.received, received=e.received)
+        except uploads_mod.Refused as e:
+            raise Fail(400, "bad_request", str(e))
+
+
+def _path(raw):
+    try:
+        return names.check_path(unquote(raw, errors="strict"))
+    except UnicodeDecodeError:
+        raise Fail(400, "bad_name", "A path is UTF-8")
+    except names.BadName as e:
+        raise Fail(400, "bad_name", str(e))
+
+
+def _range(value):
+    """K of `Range: bytes=K-`, or None: any other range is answered with the whole file, as HTTP lets a server do
+    (the protocol asks only for the rest of a file)."""
+    m = RANGE.fullmatch((value or "").strip())
+    return int(m.group(1)) if m else None
 
 
 class LocalHandler(Handler):
@@ -229,7 +324,8 @@ class SocketServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 def make_server(store, access, port=None, sock=None):
     """A server on 127.0.0.1:port (access.Local) or on the Unix socket `sock` (access.Tailnet)."""
     base = Handler if sock else LocalHandler
-    handler = type("HubHandler", (base,), {"store": store, "access": access})
+    handler = type("HubHandler", (base,), {"store": store, "access": access,
+                                           "uploads": uploads_mod.Uploads(store)})
     if sock is None:
         return LocalServer(("127.0.0.1", port), handler)
     old = os.umask(0o177)       # the socket rw for its user alone; root (tailscaled) gets in regardless
