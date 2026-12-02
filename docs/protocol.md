@@ -133,7 +133,12 @@ What a client does when the Hub can't settle something is the app's, the same on
 `config/hub/lib/*_rule.py`):
 
 - **tasks**: `<list>/<uid>.ics` (VTODO), `<list>/displayname`, `<list>/<uid>.files/<name>`. A task edited on two
-  devices is merged field by field from the version both last agreed on.
+  devices is merged field by field from the version both last agreed on: a field changed on one side takes that
+  side's value; changed on both, the newer side's (by LAST-MODIFIED, the Hub's on a tie), and the value that lost goes
+  at the end of the task's notes; a deletion never wins over an edit; done is STATUS, COMPLETED and PERCENT-COMPLETE
+  together; the place in the list (X-APPLE-SORT-ORDER) and the number (X-NIGHTDRIVE-NUMBER, the Hub's kept) lose
+  quietly. Fields a client doesn't know are carried as they are. No agreed version, or not the same task: both are
+  kept. `tests/cases/tasks_merge.json` holds the rule as cases every client runs (`tools/make_tasks_cases.py`).
 - **notes**: `.md` notes and their pictures (`.png`, `.jpg`, …), in folders of any depth; a note's file is named after
   its title (its first `# heading`; a note without one is titled by its file name).
   - Edited on two devices: both are kept. The losing side becomes a note of its own beside it, `Title (device).md`,
