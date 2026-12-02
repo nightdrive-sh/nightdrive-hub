@@ -151,6 +151,21 @@ What a client does when the Hub can't settle something is the app's, the same on
     old path back.
   - A new note's name is free only when no name in its folder differs from it just by case (`plan.md` takes `Plan.md`:
     the next is `Plan 2.md`).
+- **inbox**: `<id>/message.json` and the message's files beside it (`<id>/<name>`), every device's messages on every
+  device; `host` in message.json names the computer it was left on. A message's files never change once it is left
+  (an update adds new names), so only message.json is merged, field by field from the version both last agreed on:
+  - Its sender's fields (title, body, attachments, actions, task, `updated` and any field a client doesn't know) come
+    whole from one side: the one that changed `updated`, or with both, the newer `updated`; so a message's text and its
+    files never come from two different updates. With neither updated, a field changed on one side is that side's.
+  - `read` and `archived_at` (a time, or null): changed on one side, that side's; on both, the earlier time (read
+    anywhere is read, archived anywhere is archived). An update makes a message news again: when the side whose update
+    won has `read` null, the merged message is unread.
+  - `made` (the number of a task made from it): a number wins over none; two numbers, this side's.
+  - Marking read, unread, archived or back in the inbox changes that field alone, never `updated`, and keeps the first
+    time (`read` set again keeps the time it has).
+  - A message deleted on one device (its sender's undo) goes with its folder everywhere, even when the other side
+    marked it meanwhile. Not a JSON object on either side: both kept, as for any file. `history/` stays on its device.
+  - `tests/cases/inbox_merge.json` holds the rule as cases every client runs (`tools/make_inbox_cases.py`).
 
 ## Access
 
