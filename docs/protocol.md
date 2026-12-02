@@ -39,8 +39,11 @@ A path in a URL is percent-encoded segment by segment, as URLs are (`My%20note.m
 ### Info: `GET /v1/info`
 
 ```json
-{"name": "Nightdrive Hub", "protocol": 1, "server": "6f0c…-…"}
+{"name": "Nightdrive Hub", "protocol": 1, "server": "6f0c…-…", "uploads": {"chunk": 8388608}}
 ```
+
+`uploads` says the Hub takes big files in pieces (Big files), `chunk` being the most it takes in one piece. A Hub
+without it takes only whole writes of at most 64 MiB: a client keeps a bigger file until the Hub is updated.
 
 `server` is this Hub's id, made when its data folder is first used, and made anew when the Hub is restored from a
 backup. A client that finds a different one is talking to a new Hub (the old one was lost, replaced or restored): it
@@ -87,6 +90,11 @@ client that saw version 9 has seen everything up to 9.
 - `410`: the file was deleted. `Hub-Version` is the tombstone's, `Hub-Deleted: 1`, and the body is empty.
 - `404`: never existed.
 
+A read may ask for the rest of a file from byte `K` on with `Range: bytes=K-`, to go on with a download that broke
+off: `206` with the bytes from `K`, `Content-Range: bytes K-LAST/SIZE`, and `Hub-Version` and `Hub-Hash` of the whole
+file, so the client knows the part it has is of the same content; `416` when `K` is past the end. A Hub may answer
+`200` with the whole file instead (one from before Big files does): the client starts over.
+
 ### Write a file: `PUT /v1/c/<collection>/files/<path>?base=N`
 
 The body is the whole new content (`Content-Length` required, at most 64 MiB). `base` is the version the client last
@@ -112,6 +120,32 @@ Leaves a tombstone. `base` works as for a write, so a deletion never wins over a
 
 The Hub forgets nothing: the old content stays in its history.
 
+### Big files: uploads (planned: Nightdrive #4263)
+
+A recording is hundreds of megabytes: one request for it may take minutes, and a laptop closing its lid or a phone
+losing its network would start it over each time. A file is sent in pieces instead, and an upload that broke off goes
+on from the last piece the Hub has. A client uses this for any file bigger than it likes to send at once (Nightdrive:
+16 MiB) when the Hub's Info has `uploads`, and always for one over 64 MiB.
+
+1. **Start**: `POST /v1/c/<collection>/uploads/<path>` with `Hub-Hash` (the whole file's) and `Hub-Size` (its bytes),
+   no body. `200` `{"upload": "<id>", "received": R, "size": S, "chunk": C}`. An unfinished upload of the same
+   collection, path and hash is the one answered, with the bytes it already has (`received`), so a client goes on
+   from there without having kept the id. When the Hub already holds content with that hash (a recording renamed:
+   a write of a new path and a deletion of the old), the upload starts complete: `received` is the size.
+2. **Pieces**: `PUT /v1/uploads/<id>?offset=K` with the bytes from `K` (`Content-Length` required, at most `chunk`).
+   `200` `{"received": R}`. `K` must be what the Hub has received: otherwise `409` `{"error": "offset", "received":
+   R}` and nothing is written, and the client goes on from `R`. Past `Hub-Size`: `400` `bad_request`.
+3. **State**: `GET /v1/uploads/<id>`: `{"upload", "collection", "path", "hash", "size", "received"}`.
+4. **Commit**: `POST /v1/uploads/<id>/commit?base=N` makes the upload a write of its path, with `base` as for a
+   write, and answers as a write does (`200` with `version`, `hash`, `size`, `changed`). Its `409` has the current
+   state in its headers (`Hub-Version`, `Hub-Hash` or `Hub-Deleted: 1`) and an empty body, as the content may be big
+   too: the client reads it when it needs it. The upload stays after a `409`, so the client commits it again with
+   another base without sending it again. Not all received, or content whose hash isn't `Hub-Hash`: `400`
+   `bad_request`, and an upload whose hash is wrong is dropped.
+
+An upload not committed is gone 7 days after its last piece; it is not part of the history and isn't backed up.
+`404` `not_found` answers an upload that is unknown, committed or gone: the client starts it again.
+
 ### Errors
 
 Other failures answer `{"error": "<code>", "message": "…"}`:
@@ -125,7 +159,9 @@ Other failures answer `{"error": "<code>", "message": "…"}`:
 | 404 | `not_found` | no such file, or no such request |
 | 405 | `method` | a method the path doesn't take |
 | 411 | `length_required` | a write without `Content-Length` |
-| 413 | `too_large` | a body over 64 MiB |
+| 409 | `offset` | an upload's piece that doesn't start where the Hub's received bytes end |
+| 413 | `too_large` | a write's body over 64 MiB, or an upload's piece over its `chunk` |
+| 416 | `range` | a read's `Range` past the end of the file |
 
 ## Apps' rules
 
@@ -166,6 +202,14 @@ What a client does when the Hub can't settle something is the app's, the same on
   - A message deleted on one device (its sender's undo) goes with its folder everywhere, even when the other side
     marked it meanwhile. Not a JSON object on either side: both kept, as for any file. `history/` stays on its device.
   - `tests/cases/inbox_merge.json` holds the rule as cases every client runs (`tools/make_inbox_cases.py`).
+- **recorder**: `NAME.wav` and its transcript `NAME.txt`, in one folder, no deeper. A recording never changes once
+  saved and is big, so it goes in pieces (Big files); a transcript may be made again. A recording being made isn't in
+  the folder until it is saved, so it never syncs; nor do its exports (`.mp3`, …), which can be made again.
+  - A rename is a write of the new names and a deletion of the old ones.
+  - Two different files of one name (a recording made on two devices at the same minute under the same name): the
+    Hub's takes the name, this device's recording and its transcript become `NAME (device).wav` and `.txt`. A
+    transcript made on both: the Hub's in place, this one's kept aside.
+  - Deleted on one device: to the trash on the others, never deleted outright.
 
 ## Access
 
@@ -186,6 +230,7 @@ DATA/hub.db                      versions and history (SQLite)
 DATA/hub.lock                    held by the running Hub: one Hub per folder (restore, doctor --fix wait for it)
 DATA/<collection>/files/<path>   each live file as it is, to read or back up without the Hub
 DATA/<collection>/history/<version>-<name>   every version ever written
+DATA/uploads/<id>                unfinished uploads (planned, #4263), gone after 7 days
 ```
 
 A live file and its newest history entry are the same file on disk (a hard link), so the copy costs no space. The
