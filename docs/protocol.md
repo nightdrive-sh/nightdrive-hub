@@ -21,8 +21,8 @@ app follow them, and each runs the cases.
   - At most 255 bytes a segment and 1024 bytes in all.
   - A path can't be a file and a folder at once: writing `a` while `a/b` is a live file, or `a/b` while `a` is, is
     refused (`path_clash`).
-  - Known limit: two paths that differ only by case are two files here but one on iOS. Notes deals with that
-    (Hub 6).
+  - Known limit: two paths that differ only by case are two files here but one on iOS. The Hub takes both; the apps
+    keep from making such names (Notes: Apps' rules).
 - **Version**: a number the Hub gives each write and each deletion, one counter for the whole Hub, so it only grows.
   Clients never compare their own clocks. `0` means "no such file".
 - **Hash**: the content's SHA-256, lowercase hex.
@@ -126,6 +126,26 @@ Other failures answer `{"error": "<code>", "message": "…"}`:
 | 405 | `method` | a method the path doesn't take |
 | 411 | `length_required` | a write without `Content-Length` |
 | 413 | `too_large` | a body over 64 MiB |
+
+## Apps' rules
+
+What a client does when the Hub can't settle something is the app's, the same on every client (Nightdrive's
+`config/hub/lib/*_rule.py`):
+
+- **tasks**: `<list>/<uid>.ics` (VTODO), `<list>/displayname`, `<list>/<uid>.files/<name>`. A task edited on two
+  devices is merged field by field from the version both last agreed on.
+- **notes**: `.md` notes and their pictures (`.png`, `.jpg`, …), in folders of any depth; a note's file is named after
+  its title (its first `# heading`; a note without one is titled by its file name).
+  - Edited on two devices: both are kept. The losing side becomes a note of its own beside it, `Title (device).md`,
+    its heading saying the same (`Plan (laptop).md`, `Plan (iPhone).md`); a number after it when that is taken
+    (`Plan (laptop) 2.md`).
+  - A rename (or a move to another folder) is a write of the new path and a deletion of the old. A device that edited
+    the old path meanwhile looks for the new one among the paths new on the other side: the same bytes as the old
+    path's agreed content, or, for a note, the same text after its heading line. When that one is unchanged since the
+    move, the edit goes into it (under its new heading) and the old path is deleted, instead of the edit bringing the
+    old path back.
+  - A new note's name is free only when no name in its folder differs from it just by case (`plan.md` takes `Plan.md`:
+    the next is `Plan 2.md`).
 
 ## Access
 
