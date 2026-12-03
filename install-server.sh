@@ -173,11 +173,11 @@ RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM"
-# These need a mount namespace, which in a user service comes with a user namespace mapping only this user: root
-# (tailscaled) then shows as nobody on the socket, which the Hub allows for (access.py › tailscaled_uid). Each is tried
-# first and left out where it can't start: all of them on a kernel without unprivileged user namespaces, and on an
-# older systemd (252, EL9) PrivateDevices, ProtectKernelModules, ProtectKernelLogs and ProtectClock, which a user
-# service there fails on (218/CAPABILITIES).
+# These need a mount namespace, which a user service gets inside a user namespace mapping only this user: root
+# (tailscaled) then shows as nobody on the socket, which the Hub allows for (access.py › tailscaled_uid). PrivateUsers
+# is said, not left implied: systemd 252 (EL9) starts a user service with ProtectSystem alone and quietly leaves it
+# out, and without PrivateUsers fails some of the rest (218/CAPABILITIES). Each is tried first and left out where it
+# can't start, all of them on a kernel without unprivileged user namespaces.
 MOUNTS="ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
@@ -188,16 +188,22 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes"
-left_out=""
-while IFS= read -r line; do
-    if systemd-run --user --quiet --wait --collect -p NoNewPrivileges=yes -p "$line" true >/dev/null 2>&1; then
-        SANDBOX="$SANDBOX
-$line"
-    else
-        left_out="$left_out ${line%%=*}"
-    fi
-done <<<"$MOUNTS"
-[ -z "$left_out" ] || note "left out, as a user's service can't have them here:$left_out"
+try_props() {
+    systemd-run --user --quiet --wait --collect -p NoNewPrivileges=yes -p PrivateUsers=yes "$@" true >/dev/null 2>&1
+}
+if try_props; then
+    SANDBOX="$SANDBOX
+PrivateUsers=yes"
+    left_out=""
+    while IFS= read -r line; do
+        if try_props -p "$line"; then SANDBOX="$SANDBOX
+$line"; else left_out="$left_out ${line%%=*}"; fi
+    done <<<"$MOUNTS"
+    [ -z "$left_out" ] || note "left out, as a user's service can't have them here:$left_out"
+else
+    note "this kernel doesn't let a user's service have a user namespace: the services run without ProtectSystem,"
+    note "ProtectHome and the like, with system call filters only"
+fi
 owner_arg=""
 [ -z "$OWNER" ] || owner_arg=" --owner \"$OWNER\""
 want_unit="[Unit]
