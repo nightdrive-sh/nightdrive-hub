@@ -26,7 +26,8 @@ sudo once, and it prints them when they're missing: `loginctl enable-linger` (th
 
 Both services run sandboxed (`systemd-analyze --user security nightdrive-hub`): they may write only the data folder,
 the socket's folder and the nightly copy, have no network but Unix sockets, and a system call filter. The file system
-part needs unprivileged user namespaces; where the kernel has them off the installer says so and leaves it out.
+part needs unprivileged user namespaces, and an older systemd (252, EL9) can't give a user service all of it: the
+installer tries each option and says which it leaves out.
 
 ## Run it by hand
 

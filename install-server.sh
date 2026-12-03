@@ -66,7 +66,7 @@ case "$BACKUP" in /*) ;; *) BACKUP="$PWD/$BACKUP" ;; esac
 # They go in systemd units, which expand % and $ and split at quotes, backslashes and lines
 case "$DATA$BACKUP$OWNER" in
     *[[:cntrl:]%\"\\\$]*)
-        die "--data, --backup and --owner can't hold %, \$, \", \\ or a control character (they go in a systemd unit)." ;;
+        die "--data, --backup and --owner can't hold %, \$, \", \\ or a control character: they go in systemd units." ;;
 esac
 [ "$DRY" = 0 ] || note "(dry run: nothing is changed)"
 
@@ -174,8 +174,10 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM"
 # These need a mount namespace, which in a user service comes with a user namespace mapping only this user: root
-# (tailscaled) then shows as nobody on the socket, which the Hub allows for (access.py › tailscaled_uid). A kernel
-# without unprivileged user namespaces can't start them at all, so they're tried first and left out there.
+# (tailscaled) then shows as nobody on the socket, which the Hub allows for (access.py › tailscaled_uid). Each is tried
+# first and left out where it can't start: all of them on a kernel without unprivileged user namespaces, and on an
+# older systemd (252, EL9) PrivateDevices, ProtectKernelModules, ProtectKernelLogs and ProtectClock, which a user
+# service there fails on (218/CAPABILITIES).
 MOUNTS="ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
@@ -186,16 +188,16 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes"
-props=()
-while IFS= read -r line; do props+=(-p "$line"); done <<<"$SANDBOX
-$MOUNTS"
-if systemd-run --user --quiet --wait --collect "${props[@]}" true >/dev/null 2>&1; then
-    SANDBOX="$SANDBOX
-$MOUNTS"
-else
-    note "this kernel doesn't let a user's service have a mount namespace (unprivileged user namespaces are off):"
-    note "the services run without ProtectSystem, ProtectHome and the like, with system call filters only"
-fi
+left_out=""
+while IFS= read -r line; do
+    if systemd-run --user --quiet --wait --collect -p NoNewPrivileges=yes -p "$line" true >/dev/null 2>&1; then
+        SANDBOX="$SANDBOX
+$line"
+    else
+        left_out="$left_out ${line%%=*}"
+    fi
+done <<<"$MOUNTS"
+[ -z "$left_out" ] || note "left out, as a user's service can't have them here:$left_out"
 owner_arg=""
 [ -z "$OWNER" ] || owner_arg=" --owner \"$OWNER\""
 want_unit="[Unit]
