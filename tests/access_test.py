@@ -127,6 +127,29 @@ class SocketTest(unittest.TestCase):
             self.assertEqual(self.get({}), 403)
 
 
+class SocketDirTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="hub-sock-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_a_socket_left_behind_is_removed(self):
+        path = os.path.join(self.dir, "hub.sock")
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(path)
+        s.close()
+        access.make_socket_dir(path)
+        self.assertFalse(os.path.exists(path))
+
+    def test_anything_else_there_is_kept(self):
+        path = os.path.join(self.dir, ".bashrc")       # a mistyped --socket
+        with open(path, "w") as f:
+            f.write("mine")
+        with self.assertRaises(FileExistsError):
+            access.make_socket_dir(path)
+        with open(path) as f:
+            self.assertEqual(f.read(), "mine")
+
+
 class LocalServerTest(unittest.TestCase):
     def test_other_host_is_refused(self):
         hub = helpers.TempHub()

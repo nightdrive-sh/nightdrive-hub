@@ -12,6 +12,7 @@ can't reach it through a rebound name (DNS rebinding). Any user of this computer
 import json
 import os
 import socket
+import stat
 import struct
 import subprocess
 import threading
@@ -94,9 +95,13 @@ class Local:
 
 
 def make_socket_dir(path):
-    """The socket's folder, the user's alone, and no socket left behind by a Hub that died (bind would fail)."""
+    """The socket's folder, the user's alone, and no socket left behind by a Hub that died (bind would fail). Only a
+    socket is removed: a mistyped --socket mustn't take someone's file with it."""
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     try:
-        os.unlink(path)
+        st = os.lstat(path)
     except FileNotFoundError:
-        pass
+        return
+    if not stat.S_ISSOCK(st.st_mode):
+        raise FileExistsError("%s is there and isn't a socket: give --socket a free name" % path)
+    os.unlink(path)

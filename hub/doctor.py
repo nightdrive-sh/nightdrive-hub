@@ -19,7 +19,7 @@ import os
 import sqlite3
 import time
 
-from . import names, store
+from . import names, rows, store
 
 CHUNK = 1 << 20
 
@@ -37,22 +37,23 @@ def check(data):
     data = os.path.abspath(data)
     if not os.path.isfile(os.path.join(data, "hub.db")):
         raise FileNotFoundError("No Hub in %s (no hub.db)" % data)
-    db = sqlite3.connect("file:%s?mode=ro" % os.path.join(data, "hub.db"), uri=True, timeout=30)
+    db = rows.harden(sqlite3.connect("file:%s?mode=ro" % os.path.join(data, "hub.db"), uri=True, timeout=30))
     out = []
 
     def problem(kind, coll, path, detail):
         out.append({"kind": kind, "collection": coll, "path": path, "detail": detail})
 
     try:
-        ok = db.execute("PRAGMA integrity_check").fetchone()[0]
-        if ok != "ok":
-            problem("damaged", None, "hub.db", "SQLite: %s" % ok)
+        try:
+            rows.check(db, integrity=True)      # the paths below are made from its rows
+        except rows.BadRow as e:
+            problem("damaged", None, "hub.db", str(e))
             return out
         pruned = "pruned" in [r[1] for r in db.execute("PRAGMA table_info(history)")]
-        rows = db.execute("SELECT version, collection, path, hash, size FROM history WHERE deleted = 0%s"
+        kept_rows = db.execute("SELECT version, collection, path, hash, size FROM history WHERE deleted = 0%s"
                           % (" AND pruned = 0" if pruned else "")).fetchall()
         kept = set()
-        for version, coll, path, digest, size in rows:
+        for version, coll, path, digest, size in kept_rows:
             name = names.history_name(version, path)
             kept.add((coll, name))
             hist = os.path.join(data, coll, "history", name)

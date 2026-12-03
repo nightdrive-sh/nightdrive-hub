@@ -98,6 +98,63 @@ class BackupTest(Base):
         with self.assertRaises(FileNotFoundError):
             backup.restore(os.path.join(self.dir, "nothing"), os.path.join(self.dir, "new"))
 
+    def test_a_folder_that_isnt_a_copy_is_refused_and_left_whole(self):
+        self.put("a.ics", 0, "one")
+        docs = os.path.join(self.dir, "Documents")
+        mine = os.path.join(docs, "project", "history", "notes.txt")
+        os.makedirs(os.path.dirname(mine))
+        open(mine, "w").close()
+        with self.assertRaises(FileExistsError):
+            backup.backup(self.data, docs)      # a mistyped DEST
+        self.assertEqual(os.listdir(docs), ["project"])
+        self.assertTrue(os.path.exists(mine))
+
+    def test_dest_and_data_inside_one_another_are_refused(self):
+        self.put("a.ics", 0, "one")
+        for dest in (self.data, os.path.join(self.data, "copy"), self.dir):
+            with self.subTest(dest):
+                with self.assertRaises(ValueError):
+                    backup.backup(self.data, dest)
+        self.assertEqual(sorted(os.listdir(self.data)), [".tmp", "hub.db", "hub.db-shm", "hub.db-wal", "hub.lock",
+                                                         "tasks"])
+
+    def test_a_copy_removes_only_what_a_copy_makes(self):
+        a = self.put("a.ics", 0, "one")
+        dest = os.path.join(self.dir, "copy")
+        backup.backup(self.data, dest)
+        kept = [os.path.join(dest, "tasks", "history", "README"), os.path.join(dest, "My Stuff", "history", "1-x")]
+        for f in kept:
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            open(f, "w").close()
+        self.put("a.ics", a.version, "two")
+        self.s.db.execute("UPDATE history SET at = 0")
+        prune.prune(self.data, days=90)
+        r = backup.backup(self.data, dest)
+        self.assertEqual(r["removed"], 1)       # version 1, pruned
+        for f in kept:
+            self.assertTrue(os.path.exists(f), f)
+
+    def test_the_copy_is_the_users_alone_whatever_the_umask(self):
+        self.put("a.ics", 0, "one")
+        dest = os.path.join(self.dir, "copy")
+        os.makedirs(dest, mode=0o755)
+        os.chmod(dest, 0o755)
+        old = os.umask(0o022)
+        try:
+            backup.backup(self.data, dest)
+        finally:
+            os.umask(old)
+        self.assertEqual(os.stat(dest).st_mode & 0o777, 0o700)
+        for name in ("hub.db", backup.INFO):
+            self.assertEqual(os.stat(os.path.join(dest, name)).st_mode & 0o777, 0o600, name)
+
+    def test_a_first_copy_broken_off_goes_on(self):
+        self.put("a.ics", 0, "one")
+        dest = os.path.join(self.dir, "copy")
+        os.makedirs(dest)
+        open(os.path.join(dest, "hub.db.part"), "w").close()
+        self.assertEqual(backup.backup(self.data, dest)["added"], 1)
+
     def test_one_hub_per_data_folder(self):
         with self.assertRaises(store.Busy):
             store.Store(self.data)

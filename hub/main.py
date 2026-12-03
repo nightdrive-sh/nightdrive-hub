@@ -139,9 +139,10 @@ def main(argv=None):
     if args.command == "serve":
         try:
             return serve(args)
-        except store.Busy as e:
+        except (store.Busy, ValueError, OSError) as e:      # rows.BadRow and store.Outside are ValueErrors
             print("hub serve: %s" % e, file=sys.stderr)
             return 1
+    os.umask(0o077)     # copies and restored Hubs hold every version of every file: the user's alone
     fn = {"backup": run_backup, "restore": run_restore, "doctor": run_doctor, "prune": run_prune}[args.command]
     try:
         result, code = fn(args)

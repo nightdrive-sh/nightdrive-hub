@@ -53,6 +53,12 @@ gets a new id, so devices start fresh with it and an edit made after the backup 
 `doctor --fix` and `restore` take the data folder's lock (`hub.lock`), so the Hub must be stopped for `--fix`, and two
 Hubs can't serve one folder. Prune keeps live versions and tombstones; it marks the rows pruned and removes the files.
 
+`DEST` is a new or empty folder, or an earlier copy (it has `backup.json`): a copy removes the history files the Hub
+has pruned, so it refuses a folder that is someone else's, or one inside the data folder (or holding it). It is made
+700 and its files 600. A copy's `hub.db` is checked before a restore takes anything from it (SQLite's integrity
+check, every row's collection, path, version and hash by the protocol's rules, no triggers or views), and the Hub
+checks its own the same way on start: a database from elsewhere can't lead it to write outside its data folder.
+
 `install-server.sh` sets up `nightdrive-hub-nightly.timer` (03:30): prune, backup to `~/nightdrive-hub-backup`
 (`--backup DIR`), doctor. A run that finds a problem fails, so `systemctl --user --failed` shows it. The copy is on the
 same machine: to keep one elsewhere, back that folder up with your own tool.

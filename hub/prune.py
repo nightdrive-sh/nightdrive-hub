@@ -15,7 +15,7 @@ import os
 import sqlite3
 import time
 
-from . import names, store
+from . import names, rows, store
 
 DAYS = 90
 
@@ -38,13 +38,14 @@ def prune(data, days=DAYS, dry_run=False):
         raise FileNotFoundError("No Hub in %s (no hub.db)" % data)
     db = store.connect(data)       # brings an older Hub's hub.db up to date (the pruned column)
     try:
-        rows = db.execute(CANDIDATES, (time.time() - days * 86400,)).fetchall()
-        total = sum(r[3] for r in rows)
-        if not dry_run and rows:
+        rows.check(db)      # the files removed below are named by these rows
+        found = db.execute(CANDIDATES, (time.time() - days * 86400,)).fetchall()
+        total = sum(r[3] for r in found)
+        if not dry_run and found:
             with db:        # one transaction, committed before any file goes
                 db.execute("BEGIN IMMEDIATE")
-                db.executemany("UPDATE history SET pruned = 1 WHERE version = ?", [(r[0],) for r in rows])
-            for version, coll, path, _ in rows:
+                db.executemany("UPDATE history SET pruned = 1 WHERE version = ?", [(r[0],) for r in found])
+            for version, coll, path, _ in found:
                 try:
                     os.unlink(os.path.join(data, coll, "history", names.history_name(version, path)))
                 except FileNotFoundError:
@@ -53,4 +54,4 @@ def prune(data, days=DAYS, dry_run=False):
         raise RuntimeError("hub.db: %s" % e)
     finally:
         db.close()
-    return {"versions": len(rows), "bytes": total, "days": days, "dry_run": dry_run}
+    return {"versions": len(found), "bytes": total, "days": days, "dry_run": dry_run}

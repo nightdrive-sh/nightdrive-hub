@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 
-from . import names
+from . import names, rows
 
 CHUNK = 64 * 1024
 SCHEMA = """
@@ -72,6 +72,10 @@ def _entry(row):
     return Entry(row[0], row[1], row[2], row[3], bool(row[4])) if row else None
 
 
+class Outside(ValueError):
+    """A path that would lead out of the data folder (a symlink, or a row rows.check would refuse)."""
+
+
 class Busy(Exception):
     """Another Hub (or a restore, or doctor --fix) has this data folder."""
 
@@ -94,6 +98,7 @@ def connect(data):
     db = sqlite3.connect(os.path.join(data, "hub.db"), check_same_thread=False, isolation_level=None, timeout=30)
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=FULL")      # a version a client was told about survives a power cut
+    rows.harden(db)
     db.executescript(SCHEMA)
     for table, column, decl in COLUMNS:
         if column not in [r[1] for r in db.execute("PRAGMA table_info(%s)" % table)]:
@@ -105,6 +110,7 @@ class Store:
     def __init__(self, data, lock=True):
         self.data = os.path.abspath(data)
         os.makedirs(self.data, mode=0o700, exist_ok=True)
+        self.real = os.path.realpath(self.data)
         self.held = take(self.data) if lock else None
         self.tmp = os.path.join(self.data, ".tmp")
         os.makedirs(self.tmp, exist_ok=True)
@@ -119,8 +125,15 @@ class Store:
         # One connection behind the lock: the Hub serves one person, and one writer at a time is what keeps versions
         # in order anyway. isolation_level=None so the transactions below are exactly the ones written.
         self.db = connect(self.data)
-        self.server_id = self._server_id()
-        self.settle()
+        try:
+            rows.check(self.db)     # settle() and every write make paths from these rows
+            self.server_id = self._server_id()
+            self.settle()
+        except BaseException:
+            self.db.close()
+            if self.held:
+                self.held.close()
+            raise
 
     def close(self):
         self._announce(closing=True)    # waiting requests answer now instead of after their wait
@@ -139,11 +152,20 @@ class Store:
 
     # Paths on disk
 
+    def _inside(self, path):
+        """`path` if its folder is in the data folder once symlinks are followed, Outside otherwise. The last part
+        isn't followed: a link put in files/ by hand is replaced or removed, never written through."""
+        folder = os.path.realpath(os.path.dirname(path))
+        if folder != self.real and not folder.startswith(self.real + os.sep):
+            raise Outside("%s leads out of %s" % (path, self.data))
+        return path
+
     def file_path(self, coll, path):
-        return os.path.join(self.data, coll, "files", *path.split("/"))
+        return self._inside(os.path.join(self.data, coll, "files", *path.split("/")))
 
     def history_path(self, coll, entry):
-        return os.path.join(self.data, coll, "history", names.history_name(entry.version, entry.path))
+        name = names.history_name(entry.version, entry.path)
+        return self._inside(os.path.join(self.data, coll, "history", name))
 
     content_path = history_path     # what a read sends: the version's own file, which never changes
 
@@ -158,11 +180,11 @@ class Store:
     def changes(self, coll, since, limit):
         """(entries, cursor, more): the paths changed after `since`, oldest first, each with its state now."""
         with self.lock:
-            rows = self.db.execute(
+            found = self.db.execute(
                 "SELECT path, version, hash, size, deleted FROM files WHERE collection = ? AND version > ? "
                 "ORDER BY version LIMIT ?", (coll, since, limit + 1)).fetchall()
-        entries = [_entry(r) for r in rows[:limit]]
-        return entries, (entries[-1].version if entries else since), len(rows) > limit
+        entries = [_entry(r) for r in found[:limit]]
+        return entries, (entries[-1].version if entries else since), len(found) > limit
 
     def wait_changes(self, coll, since, limit, wait):
         """changes(), but when there are none yet, sleep up to `wait` seconds for a write or deletion in `coll` and
@@ -192,21 +214,21 @@ class Store:
         """The history file of a version with this content the Hub still keeps, or None (uploads.py: an upload of
         content the Hub has starts complete)."""
         with self.lock:
-            rows = self.db.execute(
+            found = self.db.execute(
                 "SELECT version, collection, path FROM history WHERE hash = ? AND size = ? AND deleted = 0 "
                 "AND pruned = 0 ORDER BY version DESC LIMIT 5", (hash_, size)).fetchall()
-        for version, coll, path in rows:
-            hist = os.path.join(self.data, coll, "history", names.history_name(version, path))
+        for version, coll, path in found:
+            hist = self.history_path(coll, Entry(path, version, hash_, size, False))
             if os.path.isfile(hist):
                 return hist
         return None
 
     def collections(self):
         with self.lock:
-            rows = self.db.execute(
+            found = self.db.execute(
                 "SELECT collection, MAX(version), SUM(deleted = 0) FROM files GROUP BY collection ORDER BY collection"
             ).fetchall()
-        return [{"name": r[0], "version": r[1], "files": r[2]} for r in rows]
+        return [{"name": r[0], "version": r[1], "files": r[2]} for r in found]
 
     # Writing
 
@@ -351,9 +373,9 @@ class Store:
     def settle(self):
         """Bring files/ in line with the versions after a stop between a commit and its rename."""
         with self.lock:
-            rows = self.db.execute(
+            found = self.db.execute(
                 "SELECT collection, path, version, hash, size, deleted FROM files").fetchall()
-            for row in rows:
+            for row in found:
                 coll, e = row[0], _entry(row[1:])
                 dest = self.file_path(coll, e.path)
                 if e.deleted:
