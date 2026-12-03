@@ -90,6 +90,7 @@ A big file goes in pieces (protocol.md › Big files): `POST /v1/c/<c>/uploads/<
 
 ```sh
 python3 -m unittest discover -s tests -p '*_test.py'
+.github/ci/check.py --secrets     # what CI runs: each test file with python3 -I and a throwaway home, shellcheck, gitleaks
 ```
 
 One test file per module. `tests/cases/*.json` are the protocol's shared cases, which the iOS client runs too; they

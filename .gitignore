@@ -1,2 +1,14 @@
 __pycache__/
 *.pyc
+# A Hub's data, never the repo's: its database (and SQLite's journal beside it), a data folder or backup made in the
+# checkout while trying it, and a virtualenv
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.db.part
+/data/
+/backup/
+/nightdrive-hub/
+.venv/
+venv/

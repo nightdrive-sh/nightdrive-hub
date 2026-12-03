@@ -1,0 +1,7 @@
+# Keeps the actions CI uses (pinned by commit SHA) up to date: Dependabot proposes the new SHA with its version.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
