@@ -24,6 +24,10 @@ It makes `~/nightdrive-hub` (700), a systemd user service on a Unix socket, a ni
 sudo once, and it prints them when they're missing: `loginctl enable-linger` (the Hub runs while you're logged out) and
 `tailscale serve` (Tailscale lets only root serve a Unix socket). It stops rather than take a port something else uses.
 
+Both services run sandboxed (`systemd-analyze --user security nightdrive-hub`): they may write only the data folder,
+the socket's folder and the nightly copy, have no network but Unix sockets, and a system call filter. The file system
+part needs unprivileged user namespaces; where the kernel has them off the installer says so and leaves it out.
+
 ## Run it by hand
 
 ```sh

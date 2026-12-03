@@ -150,6 +150,45 @@ class SocketDirTest(unittest.TestCase):
             self.assertEqual(f.read(), "mine")
 
 
+class UserNamespaceTest(unittest.TestCase):
+    """systemd's sandbox of a user service maps only its own user: root, tailscaled, reads as the overflow uid."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="hub-ns-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.sock = os.path.join(self.dir, "run", "hub.sock")
+        os.mkdir(os.path.dirname(self.sock), 0o700)
+
+    def uid_map(self, text):
+        path = os.path.join(self.dir, "uid_map")
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def test_root_mapped_is_root(self):
+        for text in ("         0          0 4294967295\n", "0 0 1\n1000 1000 1\n"):
+            self.assertEqual(access.tailscaled_uid(self.sock, self.uid_map(text)), 0)
+        self.assertEqual(access.tailscaled_uid(self.sock, os.path.join(self.dir, "none")), 0)
+
+    def test_root_unmapped_is_the_overflow_uid(self):
+        m = self.uid_map("      1000       1000          1\n")
+        self.assertEqual(access.tailscaled_uid(self.sock, m), access._overflow_uid())
+
+    def test_unmapped_needs_a_folder_of_its_own(self):
+        # Another user who can reach the socket would read as the same overflow uid as root: don't start
+        m = self.uid_map("1000 1000 1\n")
+        os.chmod(os.path.dirname(self.sock), 0o755)
+        with self.assertRaises(PermissionError):
+            access.tailscaled_uid(self.sock, m)
+
+    def test_verify_takes_the_uid_given(self):
+        a, b = socket.socketpair(socket.AF_UNIX)
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        self.assertTrue(access.Tailnet(None, peer=os.getuid()).verify(a))
+        self.assertFalse(access.Tailnet(None, peer=os.getuid() + 1).verify(a))
+
+
 class LocalServerTest(unittest.TestCase):
     def test_other_host_is_refused(self):
         hub = helpers.TempHub()

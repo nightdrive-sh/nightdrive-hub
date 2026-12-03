@@ -6,6 +6,10 @@ Tailscale-User-Login itself, dropping any a device sends, so from tailscaled the
 machine's own Tailscale user gets in. A server is often a tagged machine, which has no user; then the owner's login is
 given with --owner. A request without a login (a tagged device, Funnel) is refused, never taken as local.
 
+In its systemd sandbox (install-server.sh: ProtectSystem and the like) the Hub runs in a user namespace that maps only
+its own user, so root's uid reads as the overflow uid (65534), as does every other user's. There the socket's folder
+must be the Hub user's alone (700): then only root can reach the socket, and the overflow uid can only be tailscaled.
+
 Local: 127.0.0.1:PORT for development and tests. It only lets in a Host of its own, so a web page in a browser here
 can't reach it through a rebound name (DNS rebinding). Any user of this computer could, which is why it's for tests.
 """
@@ -27,6 +31,37 @@ LOCAL_HOSTS = ("127.0.0.1", "localhost")
 def default_socket():
     runtime = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
     return os.path.join(runtime, "nightdrive-hub", "hub.sock")
+
+
+def _root_mapped(uid_map="/proc/self/uid_map"):
+    """Whether root outside shows as itself in this process's user namespace (lines: inside outside count)."""
+    try:
+        with open(uid_map) as f:
+            rows = [line.split() for line in f]
+        return any(int(outside) <= 0 < int(outside) + int(count) for _, outside, count in rows)
+    except (OSError, ValueError):
+        return True         # no user namespaces here at all
+
+
+def _overflow_uid():
+    try:
+        with open("/proc/sys/kernel/overflowuid") as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return 65534
+
+
+def tailscaled_uid(sock, uid_map="/proc/self/uid_map"):
+    """The uid tailscaled (root) shows with on `sock`: 0, or the overflow uid in a user namespace that doesn't map
+    root, which only stands for root when the socket's folder keeps every other user out."""
+    if _root_mapped(uid_map):
+        return TAILSCALED_UID
+    folder = os.path.dirname(os.path.abspath(sock))
+    st = os.lstat(folder)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise PermissionError("in a user namespace root can't be told from other users: %s must be this user's "
+                              "alone (700) for the socket" % folder)
+    return _overflow_uid()
 
 
 def peer_uid(conn):
@@ -71,17 +106,17 @@ class Owner:
 class Tailnet:
     """Requests through tailscale serve: the owner's login only. The socket's own check is in `verify`."""
 
-    def __init__(self, owner):
+    def __init__(self, owner, peer=None):
         self.owner = owner
+        self.peer = peer        # tailscaled's uid as seen here (tailscaled_uid); None: TAILSCALED_UID
 
     def allowed(self, headers):
         login = headers.get("Tailscale-User-Login")
         want = self.owner.get()
         return bool(login) and want is not None and login == want
 
-    @staticmethod
-    def verify(conn):
-        return peer_uid(conn) == TAILSCALED_UID
+    def verify(self, conn):
+        return peer_uid(conn) == (TAILSCALED_UID if self.peer is None else self.peer)
 
 
 class Local:

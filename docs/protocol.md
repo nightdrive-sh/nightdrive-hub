@@ -242,6 +242,9 @@ The Hub is for one person's devices.
   `tailscale serve` passes HTTPS from the person's Tailscale network to it. `tailscale serve` sets
   `Tailscale-User-Login` itself, so it can be trusted, and only the Hub machine's own Tailscale user gets in (or the
   login given with `--owner`, for a machine that is tagged and has no user). A request without a login is refused.
+  In a sandbox with a user namespace of its own (systemd's, for a user service) root shows on the socket as the
+  overflow uid (65534) like every other user, so there the Hub takes that uid only when the socket's folder is its
+  user's alone (700), and doesn't start otherwise.
 - **Local** (development and tests): the Hub listens on `127.0.0.1:PORT` and lets in requests whose `Host` is its own,
   so a web page can't reach it through a rebound name. Any user of that computer can, so it is not for a shared
   machine.

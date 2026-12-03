@@ -67,7 +67,8 @@ def serve(args):
     else:
         sock = args.socket or access.default_socket()
         access.make_socket_dir(sock)
-        server = http.make_server(st, access.Tailnet(access.Owner(args.owner)), sock=sock)
+        guard = access.Tailnet(access.Owner(args.owner), access.tailscaled_uid(sock))
+        server = http.make_server(st, guard, sock=sock)
         where = sock + " (for tailscale serve)"
     # systemd stops a service with SIGTERM: leave serve_forever the same way as Ctrl-C does
     signal.signal(signal.SIGTERM, _stop)

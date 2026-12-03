@@ -63,8 +63,10 @@ run() {
 [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "--port is a number 1-65535."
 case "$DATA" in /*) ;; *) DATA="$PWD/$DATA" ;; esac
 case "$BACKUP" in /*) ;; *) BACKUP="$PWD/$BACKUP" ;; esac
+# They go in systemd units, which expand % and $ and split at quotes, backslashes and lines
 case "$DATA$BACKUP$OWNER" in
-    *[%\"\\]*) die "--data, --backup and --owner can't hold %, \" or \\ (they go in a systemd unit)." ;;
+    *[[:cntrl:]%\"\\\$]*)
+        die "--data, --backup and --owner can't hold %, \$, \", \\ or a control character (they go in a systemd unit)." ;;
 esac
 [ "$DRY" = 0 ] || note "(dry run: nothing is changed)"
 
@@ -158,6 +160,42 @@ else
 fi
 
 say "The service, $UNIT_NAME (systemd, this user's)"
+# Both units run sandboxed: they write only their data (and the socket's folder, and the copy), see only what a user
+# service needs and can't load or start anything odd. IPAddressDeny isn't here: a user service can't load the BPF it
+# needs, so it would only look like a guard, nor PrivateNetwork, which a user service can't have either; AF_UNIX alone
+# keeps both off the network (the Hub's tailscale status reaches tailscaled by its socket).
+SANDBOX="NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM"
+# These need a mount namespace, which in a user service comes with a user namespace mapping only this user: root
+# (tailscaled) then shows as nobody on the socket, which the Hub allows for (access.py › tailscaled_uid). A kernel
+# without unprivileged user namespaces can't start them at all, so they're tried first and left out there.
+MOUNTS="ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes"
+props=()
+while IFS= read -r line; do props+=(-p "$line"); done <<<"$SANDBOX
+$MOUNTS"
+if systemd-run --user --quiet --wait --collect "${props[@]}" true >/dev/null 2>&1; then
+    SANDBOX="$SANDBOX
+$MOUNTS"
+else
+    note "this kernel doesn't let a user's service have a mount namespace (unprivileged user namespaces are off):"
+    note "the services run without ProtectSystem, ProtectHome and the like, with system call filters only"
+fi
 owner_arg=""
 [ -z "$OWNER" ] || owner_arg=" --owner \"$OWNER\""
 want_unit="[Unit]
@@ -169,7 +207,11 @@ ExecStart=$PY -m hub serve --data \"$DATA\" --socket %t/nightdrive-hub/hub.sock$
 UMask=0077
 Restart=on-failure
 RestartSec=5
-NoNewPrivileges=yes
+RuntimeDirectory=nightdrive-hub
+RuntimeDirectoryMode=0700
+ReadWritePaths=\"$DATA\"
+$SANDBOX
+RestrictAddressFamilies=AF_UNIX
 
 [Install]
 WantedBy=default.target"
@@ -193,6 +235,8 @@ if [ "$DRY" = 0 ]; then
 fi
 
 say "Each night: prune versions replaced over 90 days ago, copy to $BACKUP, check (doctor)"
+# Made here, empty: the sandbox can only let the copy write into a folder that is there
+[ -d "$BACKUP" ] || run mkdir -p -m 700 "$BACKUP"
 # Prune first, so the copy matches the Hub; doctor last, so a problem fails the run where systemctl shows it
 want_nightly_service="[Unit]
 Description=Nightdrive Hub: prune, copy and check the data
@@ -205,7 +249,9 @@ ExecStart=$PY -m hub backup --data \"$DATA\" \"$BACKUP\"
 ExecStart=$PY -m hub doctor --data \"$DATA\"
 UMask=0077
 Nice=10
-NoNewPrivileges=yes"
+ReadWritePaths=\"$DATA\" \"$BACKUP\"
+$SANDBOX
+RestrictAddressFamilies=AF_UNIX"
 want_nightly_timer="[Unit]
 Description=Nightdrive Hub: each night
 
