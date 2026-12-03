@@ -14,6 +14,10 @@ the same offset and a slow piece holds up nobody else's upload. What arrived of 
 next start says so and the client goes on from there. The commit hashes the whole file and hands a hard link of it to
 Store.put, which makes it a version the way a whole write is made; after a 409 the upload stays, to be committed
 again with another base.
+
+The disk (limits.py): a start is refused (Full) when the bytes it and every other unfinished upload still wait for
+would leave the disk under its floor, and when MAX_OPEN uploads are unfinished already; a piece when its own bytes
+would. A file over MAX_SIZE isn't started at all.
 """
 import hashlib
 import json
@@ -23,9 +27,11 @@ import threading
 import time
 import uuid
 
-from . import store as store_mod
+from . import limits, store as store_mod
 
 CHUNK = 8 * 1024 * 1024         # the most one piece may be (Info's uploads.chunk)
+MAX_SIZE = 64 * 1024 ** 3       # the biggest file taken (413): days of recording, far over any real one
+MAX_OPEN = 32                   # unfinished uploads at once; one more start is refused until some finish or expire
 DAYS = 7                        # an upload with no piece for this long is dropped
 HASH = re.compile(r"[0-9a-f]{64}")
 ID = re.compile(r"[0-9a-f]{32}")
@@ -67,6 +73,8 @@ class Uploads:
         return os.path.join(self.dir, up + ".json")
 
     def _lock(self, up):
+        if not ID.fullmatch(up or ""):
+            raise Gone(up)      # before it has a lock: an id made up mustn't stay in _locks
         with self._guard:
             return self._locks.setdefault(up, threading.Lock())
 
@@ -122,6 +130,7 @@ class Uploads:
             raise Refused("Hub-Size is a number of bytes")
         self.sweep()
         with self._guard:
+            waiting, count = 0, 0       # bytes the unfinished uploads still wait for, and how many there are
             for name in os.listdir(self.dir):
                 if name.endswith(".json") and ID.fullmatch(name[:-5]):
                     try:
@@ -132,11 +141,18 @@ class Uploads:
                                                                                               size):
                         os.utime(self._meta(found["upload"]))     # a start is a sign of life too
                         return found
+                    waiting += max(0, found["size"] - found["received"])
+                    count += 1
+            if count >= MAX_OPEN:
+                raise limits.Full("%d uploads are unfinished on the Hub: finish them or wait a week" % count)
             up = uuid.uuid4().hex
             known = self.store.known(hash_, size)
-            if known:
+            try:
+                if not known:
+                    raise FileNotFoundError
                 os.link(known, self._data(up))
-            else:
+            except FileNotFoundError:   # none, or pruned since known() found it: the bytes are sent after all
+                limits.need(self.store.data, waiting + size)
                 open(self._data(up), "wb").close()
             meta = {"collection": coll, "path": path, "hash": hash_, "size": size}
             tmp = self._meta(up) + ".part"
@@ -162,6 +178,7 @@ class Uploads:
                 raise Refused("The piece goes past Hub-Size")
             if length == 0:
                 return offset
+            limits.need(self.store.data, length)
             os.utime(self._meta(up))
             with open(self._data(up), "r+b") as f:
                 f.seek(offset)

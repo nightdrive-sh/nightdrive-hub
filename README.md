@@ -34,6 +34,11 @@ python3 -m hub serve --data ~/nightdrive-hub                 # a Unix socket for
 The second is the real one: only the machine's own Tailscale user gets in (`--owner LOGIN` on a tagged machine).
 Any user of the computer can reach the first.
 
+A connection quiet for 90 seconds is closed, at most 64 are served at once (one more gets `503`), and the Hub leaves
+1 GiB of its disk free (5 % of a smaller one): a write that would take it lower gets `507` and waits on the device.
+A failure it doesn't expect answers `500` and leaves one line in the journal, its type only, never a file's name
+(protocol.md › Limits).
+
 ## Backup, restore, check, prune
 
 Every device has the live files, so a lost Hub is replaced by a new, empty one: the devices fill it again and delete

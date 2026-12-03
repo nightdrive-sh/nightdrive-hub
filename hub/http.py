@@ -3,16 +3,22 @@ Big files' uploads are in uploads.py, their requests here too.
 
 HTTP/1.1 with keep-alive, because a sync is many small requests in a row. Every answer has a Content-Length, and an
 answer given before the body was read closes the connection, so the unread body can't be taken for the next request.
+A body comes with a Content-Length of digits only, never chunked: anything else is refused and the connection closed,
+as a proxy in front might read the body's end differently. Timeouts, the connections served at once and the disk's
+floor are in limits.py. A failure the Hub doesn't expect answers 500 with no details (they would name people's files)
+and leaves one line in the journal.
 """
 import json
 import os
+import sqlite3
 import re
 import socket
 import socketserver
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import names, store as store_mod, uploads as uploads_mod
+from . import limits, names, store as store_mod, uploads as uploads_mod
 
 MAX_BODY = 64 * 1024 * 1024     # protocol.md › Write; a bigger file goes in pieces (Big files)
 DEFAULT_LIMIT = 1000
@@ -23,6 +29,8 @@ MAX_WAIT = 55
 FILE_PREFIX = "/v1/c/"
 UPLOAD_PREFIX = "/v1/uploads/"
 RANGE = re.compile(r"bytes=([0-9]{1,18})-")
+DIGITS = re.compile(r"[0-9]{1,18}")
+GONE = (ConnectionError, TimeoutError, socket.timeout)     # socket.timeout is TimeoutError from Python 3.10 on
 
 
 class Fail(Exception):
@@ -51,6 +59,7 @@ def _int(query, key, default=None, low=0, high=None):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "NightdriveHub/1"
+    timeout = limits.TIMEOUT    # StreamRequestHandler sets it on the socket: a quiet connection is closed
     store = None        # store.Store, set by make_server
     uploads = None      # uploads.Uploads of the same store
     access = None       # access.Tailnet or access.Local
@@ -65,11 +74,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Hub-Server", self.store.server_id)
+        if self._allowed:
+            self.send_header("Hub-Server", self.store.server_id)   # not told to whoever isn't let in
         for k, v in (extra or {}).items():
             self.send_header(k, v)
-        if not self._body_read and self.headers.get("Content-Length", "0").strip() not in ("", "0"):
+        if self.close_connection or (not self._body_read and self.headers.get("Content-Length", "0") != "0"):
+            self.close_connection = True
             self.send_header("Connection", "close")     # a body left unread would be taken for the next request
+        self._answered = True
         self.end_headers()
 
     def _json(self, status, body, extra=None):
@@ -118,15 +130,64 @@ class Handler(BaseHTTPRequestHandler):
         self._handle("PATCH")
 
     def _handle(self, method):
-        self._body_read = False     # one handler serves every request on a kept-alive connection
+        # One handler serves every request on a kept-alive connection
+        self._body_read = self._allowed = self._answered = False
         try:
-            if not self.access.allowed(self.headers):
-                raise Fail(403, "forbidden", "Only the Hub's own user")
-            self._route(method)
-        except Fail as e:
-            self._json(e.status, dict(e.extra, error=e.code, message=e.message))
-        except (BrokenPipeError, ConnectionResetError):
+            self._answer(method)
+        except GONE:
+            self.close_connection = True    # the client is gone or too slow: no one to answer
+        except Exception as e:
+            # Its type and errno only: a message or a traceback would name people's files in the journal
+            print("hub: %s %s failed: %s" % (method, self._kind(), limits.describe(e)), file=sys.stderr, flush=True)
             self.close_connection = True
+            if not self._answered:
+                try:
+                    self._json(500, {"error": "internal", "message": "The Hub failed: try again"})
+                except GONE:
+                    pass
+        finally:
+            if self.connection is not None:
+                self.connection.settimeout(self.timeout)   # a body's deadline (limits.Body) lowers it
+
+    def _answer(self, method):
+        try:
+            try:
+                self._framing()
+                self._allowed = self.access.allowed(self.headers)
+                if not self._allowed:
+                    raise Fail(403, "forbidden", "Only the Hub's own user")
+                self._route(method)
+            except limits.Full as e:
+                raise Fail(507, "full", str(e))
+            except (OSError, sqlite3.Error) as e:
+                if isinstance(e, GONE) or not limits.is_full(e):
+                    raise
+                raise Fail(507, "full", "The Hub's disk is full: free some space on it")
+        except Fail as e:
+            if self._answered:      # the answer was on its way: nothing more can be said on this connection
+                self.close_connection = True
+            else:
+                self._json(e.status, dict(e.extra, error=e.code, message=e.message))
+
+    def _kind(self):
+        """What a request was, without its path: for the journal."""
+        path = urlsplit(self.path).path
+        for prefix in (FILE_PREFIX, UPLOAD_PREFIX):
+            if path.startswith(prefix):
+                return prefix + "…"
+        return path[:40]
+
+    def _framing(self):
+        """A body's length as the protocol takes it: one Content-Length of digits, no Transfer-Encoding. Anything
+        else closes the connection, since where its body ends is unknown."""
+        lengths = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") is not None or len(lengths) > 1 or (
+                lengths and not DIGITS.fullmatch(lengths[0])):
+            self.close_connection = True
+            raise Fail(400, "bad_request", "A body is sent with one Content-Length (digits), not chunked")
+
+    def _body(self, length):
+        return limits.Body(self.rfile, self.connection, length, self.timeout)
 
     def _route(self, method):
         url = urlsplit(self.path)
@@ -204,20 +265,16 @@ class Handler(BaseHTTPRequestHandler):
     def _length(self, most, what):
         if "Content-Length" not in self.headers:
             raise Fail(411, "length_required", "Content-Length is needed")
-        try:
-            length = int(self.headers["Content-Length"])
-        except ValueError:
-            raise Fail(400, "bad_request", "Content-Length is a number")
-        if length < 0:
-            raise Fail(400, "bad_request", "Content-Length is a number")
+        length = int(self.headers["Content-Length"])        # digits only (_framing)
         if length > most:
             raise Fail(413, "too_large", "%s is at most %d bytes" % (what, most))
         return length
 
     def _put(self, coll, path, base):
         length = self._length(MAX_BODY, "A file")
+        limits.need(self.store.data, length)
         try:
-            upload = self.store.receive(self.rfile, length, self.headers.get("Hub-Hash"))
+            upload = self.store.receive(self._body(length), length, self.headers.get("Hub-Hash"))
         except store_mod.BadUpload as e:
             raise Fail(400, "bad_request", str(e))
         finally:
@@ -234,10 +291,12 @@ class Handler(BaseHTTPRequestHandler):
     # Big files (protocol.md › Big files)
 
     def _start(self, coll, path):
-        try:
-            size = int(self.headers.get("Hub-Size", ""))
-        except ValueError:
+        size = self.headers.get("Hub-Size", "")
+        if not DIGITS.fullmatch(size):
             raise Fail(400, "bad_request", "Hub-Size is needed: the file's bytes")
+        size = int(size)
+        if size > uploads_mod.MAX_SIZE:
+            raise Fail(413, "too_large", "A file is at most %d bytes" % uploads_mod.MAX_SIZE)
         try:
             up = self.uploads.start(coll, path, self.headers.get("Hub-Hash"), size)
         except uploads_mod.Refused as e:
@@ -270,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
             offset = _int(query, "offset")
             length = self._length(uploads_mod.CHUNK, "A piece")
             try:
-                received = self.uploads.piece(up, offset, self.rfile, length)
+                received = self.uploads.piece(up, offset, self._body(length), length)
             except store_mod.BadUpload as e:
                 self._body_read = True
                 self.close_connection = True
@@ -308,11 +367,11 @@ class LocalHandler(Handler):
     disable_nagle_algorithm = True
 
 
-class LocalServer(ThreadingHTTPServer):
+class LocalServer(limits.Gate, ThreadingHTTPServer):
     daemon_threads = True
 
 
-class SocketServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+class SocketServer(limits.Gate, socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     """HTTP on a Unix socket, for tailscaled alone (access.py)."""
     daemon_threads = True
     request_queue_size = socket.SOMAXCONN   # tailscaled answers 502 rather than wait on a full backlog

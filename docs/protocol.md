@@ -156,15 +156,35 @@ Other failures answer `{"error": "<code>", "message": "…"}`:
 | Status | `error` | When |
 | --- | --- | --- |
 | 400 | `bad_name` | the collection or path breaks the rules above |
-| 400 | `bad_request` | `base`, `since`, `limit`, `wait`, `offset`, `Hub-Size` or `Hub-Hash` missing or not right, a hash that doesn't match, an upload's piece past its size or a commit before all is received |
+| 400 | `bad_request` | `Content-Length` not digits, or `Transfer-Encoding`; `base`, `since`, `limit`, `wait`, `offset`, `Hub-Size` or `Hub-Hash` missing or not right, a hash that doesn't match, an upload's piece past its size or a commit before all is received |
 | 400 | `path_clash` | the path would be a file and a folder at once |
 | 403 | `forbidden` | not the Hub's own user (Access) |
 | 404 | `not_found` | no such file, upload or request |
 | 405 | `method` | a method the path doesn't take |
 | 411 | `length_required` | a write without `Content-Length` |
 | 409 | `offset` | an upload's piece that doesn't start where the Hub's received bytes end |
-| 413 | `too_large` | a write's body over 64 MiB, or an upload's piece over its `chunk` |
+| 413 | `too_large` | a write's body over 64 MiB, an upload's piece over its `chunk`, or its `Hub-Size` over 64 GiB |
 | 416 | `range` | a read's `Range` past the end of the file |
+| 500 | `internal` | a failure the Hub didn't expect; its message names nothing, and the client tries again later |
+| 503 | `busy` | the Hub serves too many connections (Limits); `Retry-After` says when to try again |
+| 507 | `full` | the Hub's disk would be left under its floor, or 32 uploads are unfinished (Limits) |
+
+A `503` `busy` comes before the request is read, so it has no `Hub-Server`; nor has a `403`, which tells nothing
+about the Hub to whoever isn't let in.
+
+### Limits
+
+What keeps one stuck client or a full disk from taking the Hub down:
+
+- A body has one `Content-Length` of digits; `Transfer-Encoding` (chunked) is refused (`400`) and the connection
+  closed, as is any answer given before a body was read.
+- A connection that sends nothing for 90 seconds is closed (a changes request waits at most 55), and a body must come
+  at 8 KiB a second on average after its first 90 seconds: a phone that died mid-piece frees its upload, and keeps
+  what came, for the next start.
+- The Hub serves 64 connections at once; one more is answered `503` `busy` and closed.
+- A write or an upload's start or piece that would leave the disk under 1 GiB free (or 5 % of a smaller disk) is
+  refused `507` `full`, counting what the unfinished uploads still wait for; so is one more start with 32 uploads
+  unfinished, and a write the disk runs out under. The client keeps the file and tries again later.
 
 ## Apps' rules
 
