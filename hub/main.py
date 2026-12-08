@@ -92,6 +92,9 @@ def _size(n):
 def run_backup(a):
     r = backup.backup(a.data, a.dest, a.link)
     if not a.json:
+        if r["set_aside"]:
+            print("%s held another Hub's copy, or another past of this one (%s): it is kept whole in %s, and a new "
+                  "copy was started." % (a.dest, r["why"], os.path.join(a.dest, r["set_aside"])))
         print("Copy of %s in %s: %d files, %d versions (%d new, %d pruned since)."
               % (r["server"], a.dest, r["files"], r["versions"], r["added"], r["removed"]))
         for m in r["missing"]:

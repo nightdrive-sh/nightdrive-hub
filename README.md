@@ -65,7 +65,10 @@ Hubs can't serve one folder. Prune keeps live versions and tombstones; it marks 
 
 `DEST` is a new or empty folder, or an earlier copy (it has `backup.json`): a copy removes the history files the Hub
 has pruned, so it refuses a folder that is someone else's, or one inside the data folder (or holding it). It is made
-700 and its files 600. A copy's `hub.db` is checked before a restore takes anything from it (SQLite's integrity
+700 and its files 600. A copy goes on in `DEST` only while `DEST` is an earlier state of the same Hub (every version
+in it the Hub's same version, by hash). A new Hub put in place of a lost one, or one restored from an older copy,
+numbers its versions differently: the copy that was there is then moved whole into `DEST/_earlier/<date>-<id>`, where
+`hub restore` takes it like any other copy, and a new copy is started beside it. Nothing of it is pruned or replaced. A copy's `hub.db` is checked before a restore takes anything from it (SQLite's integrity
 check, every row's collection, path, version and hash by the protocol's rules, no triggers or views), and the Hub
 checks its own the same way on start: a database from elsewhere can't lead it to write outside its data folder.
 
