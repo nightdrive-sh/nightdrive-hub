@@ -242,7 +242,9 @@ What a client does when the Hub can't settle something is the app's, the same on
   - Marking read, unread, archived or back in the inbox changes that field alone, never `updated`, and keeps the first
     time (`read` set again keeps the time it has).
   - A message deleted on one device (its sender's undo) goes with its folder everywhere, even when the other side
-    marked it meanwhile. Not a JSON object on either side: both kept, as for any file. `history/` stays on its device.
+    marked it meanwhile, or its sender updated it there: in either order the deletion wins over the edit (an update
+    elsewhere doesn't bring it back), and files that update added go too, never fetched into the folder deleted here.
+    Not a JSON object on either side: both kept, as for any file. `history/` stays on its device.
   - `tests/cases/inbox_merge.json` holds the rule as cases every client runs (`tools/make_inbox_cases.py`).
 - **recorder**: `NAME.wav` and its transcript `NAME.txt`, in one folder, no deeper. A recording never changes once
   saved and is big, so it goes in pieces (Big files); a transcript may be made again. A recording being made isn't in
