@@ -34,11 +34,22 @@ echo "tailscale $*" >>"$STUBS/log"
 case "$*" in
     "status --json") cat "$STUBS/status.json" ;;
     "serve status --json") cat "$STUBS/serve.json" 2>/dev/null || echo '{}' ;;
-    "serve --bg --https="*)
-        port="${3#--https=}"
-        printf '{"TCP": {"%s": {"HTTPS": true}}, "Web": {"hub.example.ts.net:%s": {"Handlers": {"/": {"Proxy": "%s"}}}}}' \
-            "$port" "$port" "$4" >"$STUBS/serve.json" ;;
-    "serve --https="*" off") rm -f "$STUBS/serve.json" ;;
+    "serve --bg --https="*|"serve --https="*" off")
+        # Added to or taken from what is served, as tailscale does
+        python3 - "$STUBS/serve.json" "$@" <<'PY'
+import json, os, sys
+path, args = sys.argv[1], [a for a in sys.argv[3:] if a != "--bg"]
+port, what = args[0][len("--https="):], args[1]
+cfg = json.load(open(path)) if os.path.exists(path) else {"TCP": {}, "Web": {}}
+if what == "off":
+    cfg["TCP"].pop(port, None)
+    cfg["Web"].pop("hub.example.ts.net:" + port, None)
+else:
+    cfg["TCP"][port] = {"HTTPS": True}
+    cfg["Web"]["hub.example.ts.net:" + port] = {"Handlers": {"/": {"Proxy": what}}}
+json.dump(cfg, open(path, "w"), sort_keys=True)
+PY
+        ;;
     *) exit 1 ;;
 esac
 ''',
@@ -115,12 +126,47 @@ class Install(unittest.TestCase):
             unit = f.read()
         self.assertIn('--data "%s"' % self.path("disk/hub"), unit)
         self.assertIn('--owner "me@x"', unit)
+        log = len(self.log())
         out = self.install()
         self.assertEqual(self.snapshot(), before, out)
         self.assertFalse(os.path.exists(self.path("nightdrive-hub")))
         self.assertFalse(os.path.exists(self.path("nightdrive-hub-backup")))
         self.assertIn("https://hub.example.ts.net:8443", out)
-        self.assertNotIn("restart", " ".join(self.log()[-10:]))
+        self.assertNotIn("restart", " ".join(self.log()[log:]))
+        # The same folders given again, one with a trailing slash, are no change; nor is a dry run
+        self.install("--data", self.path("disk/hub") + "/", "--port", "8443")
+        self.install("--dry-run")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_folder_with_a_space(self):
+        data = self.path("my disk/hub")
+        self.install("--data", data, "--backup", self.path("my disk/copy"), "--owner", "me@x")
+        before = self.snapshot()
+        out = self.install()
+        self.assertEqual(self.snapshot(), before, out)
+        self.assertIn("data: " + data, out)
+
+    def test_other_port_stops_and_switches(self):
+        self.install(*self.chosen())
+        before = self.snapshot()
+        code, out = self.run_script("--port", "8470")
+        self.assertEqual(code, 1, out)
+        self.assertIn("--switch-port", out)
+        self.assertEqual(self.snapshot(), before)
+        out = self.install("--port", "8470", "--switch-port")
+        self.assertIn("port: 8443 -> 8470", out)
+        self.assertIn("https://hub.example.ts.net:8470", out)
+        # Served on several ports now (each old one stays until turned off), a run without --port takes the lowest,
+        # by number: 8443, before 9000 and 10443
+        self.install("--port", "10443", "--switch-port")
+        out = self.install("--port", "9000", "--switch-port")
+        out = self.install()
+        self.assertIn("https://hub.example.ts.net:8443", out)
+        code, out = self.run_script("--uninstall")
+        self.assertEqual(code, 0, out)
+        for port in ("8443", "8470", "9000", "10443"):
+            self.assertIn("tailscale serve --https=%s off" % port, out)
+        self.assertEqual(self.snapshot()[:2], ({}, '{"TCP": {}, "Web": {}}'))
 
     def test_other_data_folder_stops_before_any_change(self):
         self.install(*self.chosen())
@@ -173,7 +219,7 @@ class Install(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("tailscale serve --https=8443 off", out)
         self.assertIn(self.path("disk/hub"), out)
-        self.assertEqual(self.snapshot()[:2], ({}, ""))
+        self.assertEqual(self.snapshot()[:2], ({}, '{"TCP": {}, "Web": {}}'))
 
 
 if __name__ == "__main__":

@@ -2,13 +2,15 @@
 # Install Nightdrive Hub on this machine for its own user, and put it on the user's tailnet.
 #
 #   ./install-server.sh [--port 8470] [--data ~/nightdrive-hub] [--backup ~/nightdrive-hub-backup]
-#                       [--owner LOGIN | --no-owner] [--switch-data] [--dry-run]
+#                       [--owner LOGIN | --no-owner] [--switch-data] [--switch-port] [--dry-run]
 #   ./install-server.sh --uninstall [--dry-run]
 #
 # Runs from a checkout of this repo, as the user whose Hub it is (never root), and may be run again: it only does
 # what isn't done yet. Run again, it keeps what the installed Hub has (its data folder, copy, owner and port) for
-# each option not given, says what a given one changes, and moves the Hub to another data folder only with
-# --switch-data, as that is a different Hub to the devices. Its checks come before it changes anything. It says what it does, step by step. What needs sudo it prints for the user to run: linger, and
+# each option not given and says what a given one changes. It moves the Hub to another data folder only with
+# --switch-data (a different Hub to the devices) and to another port only with --switch-port (a different address).
+# Its checks come before it changes anything. It says what it does, step by step. What needs sudo it prints for the
+# user to run: linger, and
 # tailscale serve (Tailscale lets only root serve a Unix socket, even to its operator). It never touches another
 # service: an HTTPS port that tailscale serve or a program already uses stops it.
 #
@@ -37,6 +39,7 @@ OWNER=""
 DRY=0
 UNINSTALL=0
 SWITCH_DATA=0
+SWITCH_PORT=0
 GIVEN=" "                                   # the options given, as " port data backup owner "
 
 usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
@@ -49,6 +52,7 @@ while [ $# -gt 0 ]; do
         --owner) OWNER="$2"; GIVEN="$GIVEN owner "; shift ;;
         --no-owner) OWNER=""; GIVEN="$GIVEN owner " ;;
         --switch-data) SWITCH_DATA=1 ;;
+        --switch-port) SWITCH_PORT=1 ;;
         --dry-run) DRY=1 ;;
         --uninstall) UNINSTALL=1 ;;
         -h|--help) usage ;;
@@ -71,6 +75,9 @@ given() { case "$GIVEN" in *" $1 "*) return 0 ;; esac; return 1; }
 [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "--port is a number 1-65535."
 case "$DATA" in /*) ;; *) DATA="$PWD/$DATA" ;; esac
 case "$BACKUP" in /*) ;; *) BACKUP="$PWD/$BACKUP" ;; esac
+# As the units have them, so a folder given again with a trailing slash isn't another folder
+while [ "${DATA%/}" != "$DATA" ] && [ "$DATA" != / ]; do DATA="${DATA%/}"; done
+while [ "${BACKUP%/}" != "$BACKUP" ] && [ "$BACKUP" != / ]; do BACKUP="${BACKUP%/}"; done
 # They go in systemd units, which expand % and $ and split at quotes, backslashes and lines
 case "$DATA$BACKUP$OWNER" in
     *[[:cntrl:]%\"\\\$]*)
@@ -80,8 +87,8 @@ esac
 
 have_tailscale() { command -v tailscale >/dev/null 2>&1; }
 
-# The HTTPS port tailscale serve passes to this Hub's socket, empty when none
-served_port() {
+# The HTTPS ports tailscale serve passes to this Hub's socket, lowest first, empty when none
+served_ports() {
     have_tailscale || return 0
     tailscale serve status --json 2>/dev/null | SOCK="$SOCK" python3 -c '
 import json, os, sys
@@ -90,9 +97,9 @@ try:
     cfg = json.loads(sys.stdin.read() or "{}")
 except ValueError:
     cfg = {}
-ports = sorted(host.rsplit(":", 1)[-1] for host, web in (cfg.get("Web") or {}).items()
-               if any(h.get("Proxy") == want for h in (web.get("Handlers") or {}).values()))
-print(ports[0] if ports else "")' || true
+ports = sorted({int(host.rsplit(":", 1)[-1]) for host, web in (cfg.get("Web") or {}).items()
+                if any(h.get("Proxy") == want for h in (web.get("Handlers") or {}).values())})
+print(" ".join(map(str, ports)))' || true
 }
 
 # What the installed Hub has, read back from its units and tailscale serve: a run that doesn't name them keeps them.
@@ -107,7 +114,13 @@ HAD_DATA="$(unit_arg "$UNIT" '.* serve --data "\([^"]*\)".*')"
 HAD_OWNER="$(unit_arg "$UNIT" '.* serve .* --owner "\([^"]*\)".*')"
 [ -n "$HAD_DATA" ] || HAD_DATA="$(unit_arg "$UNITS/$NIGHTLY.service" '.* prune --data "\([^"]*\)".*')"
 HAD_BACKUP="$(unit_arg "$UNITS/$NIGHTLY.service" '.* backup --data "[^"]*" "\([^"]*\)".*')"
-HAD_PORT="$(served_port)"
+HAD_PORTS="$(served_ports)"
+# A Hub served on more than one port (an old one never turned off) keeps the one --port names, or the lowest
+case " $HAD_PORTS " in
+    "  ") HAD_PORT="" ;;
+    *" $PORT "*) if given port; then HAD_PORT="$PORT"; else HAD_PORT="${HAD_PORTS%% *}"; fi ;;
+    *) HAD_PORT="${HAD_PORTS%% *}" ;;
+esac
 given port || PORT="${HAD_PORT:-$PORT}"
 given data || DATA="${HAD_DATA:-$DATA}"
 given backup || BACKUP="${HAD_BACKUP:-$BACKUP}"
@@ -149,14 +162,14 @@ if [ "$UNINSTALL" = 1 ]; then
     say "Removing the server's code"
     if [ -d "$APP" ]; then run rm -rf "$APP"; else note "no code in $APP"; fi
     say "Taking the Hub off the tailnet"
-    if have_tailscale && [ "$(serve_state)" = ours ]; then
-        if ! run tailscale serve --https="$PORT" off; then
+    # Every port serving the Hub's socket, an old one left after --switch-port too
+    for p in $HAD_PORTS; do
+        if ! run tailscale serve --https="$p" off; then
             note "Tailscale lets only root change a Unix socket's serve. Run it yourself:"
-            note "    sudo tailscale serve --https=$PORT off"
+            note "    sudo tailscale serve --https=$p off"
         fi
-    else
-        note "tailscale serve has nothing of the Hub's on port $PORT"
-    fi
+    done
+    [ -n "$HAD_PORTS" ] || note "tailscale serve has nothing of the Hub's"
     say "Left as it is: the data"
     note "$DATA holds the synced files and their history. Every device has its own copy, so"
     note "deleting this loses nothing the devices don't have: rm -rf '$DATA'"
@@ -203,9 +216,13 @@ if [ -n "$HAD_DATA" ] && [ "$OWNER" != "$HAD_OWNER" ]; then
 elif [ -n "$OWNER" ]; then
     note "owner: $OWNER"
 fi
-if [ -n "$HAD_PORT" ] && [ "$PORT" != "$HAD_PORT" ]; then
-    note "port: $HAD_PORT -> $PORT (devices join the new address; port $HAD_PORT's serve stays until"
-    note "    sudo tailscale serve --https=$HAD_PORT off)"
+if [ -n "$HAD_PORT" ] && [ "$PORT" != "$HAD_PORT" ] && [ "$SWITCH_PORT" = 0 ]; then
+    die "the installed Hub is served on port $HAD_PORT, not $PORT.
+   On another port it has another address: every device joins it again.
+   To keep it, run this without --port (or --port $HAD_PORT). To move it to $PORT all the same, add --switch-port."
+elif [ -n "$HAD_PORT" ] && [ "$PORT" != "$HAD_PORT" ]; then
+    note "port: $HAD_PORT -> $PORT (--switch-port; every device joins the new address, and port $HAD_PORT's serve"
+    note "stays until: sudo tailscale serve --https=$HAD_PORT off)"
 elif [ -n "$HAD_PORT" ]; then
     note "port: $PORT"
 fi
