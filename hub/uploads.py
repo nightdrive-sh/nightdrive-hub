@@ -129,6 +129,9 @@ class Uploads:
         if size < 0:
             raise Refused("Hub-Size is a number of bytes")
         self.sweep()
+        # Content the Hub keeps already, checked by its hash (store.known): read before the guard, which every
+        # upload's pieces take too, so a big file's hashing holds up no other upload (#4685)
+        known = self.store.known(hash_, size)
         with self._guard:
             waiting, count = 0, 0       # bytes the unfinished uploads still wait for, and how many there are
             for name in os.listdir(self.dir):
@@ -146,7 +149,6 @@ class Uploads:
             if count >= MAX_OPEN:
                 raise limits.Full("%d uploads are unfinished on the Hub: finish them or wait a week" % count)
             up = uuid.uuid4().hex
-            known = self.store.known(hash_, size)
             try:
                 if not known:
                     raise FileNotFoundError
