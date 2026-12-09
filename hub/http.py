@@ -100,7 +100,14 @@ class Handler(BaseHTTPRequestHandler):
         hdrs = {"Hub-Version": str(entry.version), "Hub-Hash": entry.hash}
         if not body:
             return self._head(status, 0, "application/octet-stream", hdrs)
-        with open(self.store.content_path(coll, entry), "rb") as f:
+        try:
+            f = open(self.store.content_path(coll, entry), "rb")
+        except FileNotFoundError:
+            # Its history file is lost (hub doctor: damaged). This file's trouble alone: the client skips it and
+            # syncs the rest (#4681). The journal gets no name, as for any failure
+            print("hub: a read found its content lost (hub doctor)", file=sys.stderr, flush=True)
+            raise Fail(500, "damaged", "This file's content is lost on the Hub: hub doctor names it")
+        with f:
             if start is not None:
                 hdrs["Content-Range"] = "bytes %d-%d/%d" % (start, entry.size - 1, entry.size)
                 f.seek(start)

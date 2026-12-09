@@ -108,7 +108,9 @@ def run_restore(a):
         print("The Hub is back in %s: %d files, as of version %d of %s. Its id is new (%s), so each device starts "
               "fresh: it adds and merges, and deletes nothing." % (a.data, r["files"], r["newest"],
                                                                    r["restored_from"], r["server"]))
-    return r, 0
+        for m in r["missing"]:
+            print("  missing in the copy: %s (hub doctor)" % m)
+    return r, 1 if r["missing"] else 0
 
 
 def run_doctor(a):

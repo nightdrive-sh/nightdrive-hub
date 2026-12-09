@@ -72,6 +72,10 @@ numbers its versions differently: the copy that was there is then moved whole in
 check, every row's collection, path, version and hash by the protocol's rules, no triggers or views), and the Hub
 checks its own the same way on start: a database from elsewhere can't lead it to write outside its data folder.
 
+A version whose history file is lost (a disk fault, space freed by hand) stops nothing else. On start the Hub takes it
+back from `files/` when that still has its content, and otherwise serves the rest: a read of that file answers
+`damaged`, which the device skips, and `doctor` names it. A copy without it restores the rest and lists what is missing.
+
 `install-server.sh` sets up `nightdrive-hub-nightly.timer` (03:30): prune, backup to `~/nightdrive-hub-backup`
 (`--backup DIR`), doctor. A run that finds a problem fails, so `systemctl --user --failed` shows it. The copy is on the
 same machine: to keep one elsewhere, back that folder up with your own tool.

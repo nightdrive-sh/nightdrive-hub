@@ -73,9 +73,11 @@ def check(data):
     for (coll, path), version in sorted(live.items()):
         shown = os.path.join(data, coll, "files", *path.split("/"))
         hist = os.path.join(data, coll, "history", names.history_name(version, path))
+        if not os.path.isfile(hist):
+            continue        # damaged above: files/ has nothing to show, and --fix nothing to put there
         if not os.path.isfile(shown):
             problem("view", coll, path, "missing from files/")
-        elif os.path.isfile(hist) and not os.path.samefile(shown, hist):
+        elif not os.path.samefile(shown, hist):
             same = _hash(shown) == _hash(hist)
             problem("view", coll, path, "files/ has a copy" if same else "files/ has other content (edited by hand?)")
     for coll in sorted(os.listdir(data)):

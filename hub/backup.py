@@ -275,11 +275,23 @@ def restore(copy, data):
             src.close()
         old = db.execute("SELECT value FROM meta WHERE key = 'server'").fetchone()[0]
         newest = db.execute("SELECT MAX(version) FROM history").fetchone()[0] or 0
-        for coll, name in sorted(_history_names(db)):
+        missing, gone = [], []
+        for version, coll, path, live in db.execute(
+                "SELECT h.version, h.collection, h.path, f.version IS NOT NULL FROM history h LEFT JOIN files f "
+                "ON f.collection = h.collection AND f.path = h.path AND f.version = h.version "
+                "WHERE h.deleted = 0 AND h.pruned = 0 ORDER BY h.version").fetchall():
+            name = names.history_name(version, path)
             hist = os.path.join(copy, coll, "history", name)
-            if os.path.exists(hist):
+            if os.path.isfile(hist):
                 # Copied, not linked: the restored Hub's files are its own, whatever happens to the copy later
                 _place(hist, os.path.join(data, coll, "history", name), link=False)
+            elif live:
+                # Missing from the copy (backup listed it so): the rest is restored, and doctor names it (#4681)
+                missing.append("%s/%s (version %d)" % (coll, path, version))
+            else:
+                gone.append(version)    # an older version, most likely pruned while the copy was made
+        # Let go of as prune does, so doctor doesn't call them damaged for good
+        db.executemany("UPDATE history SET pruned = 1 WHERE version = ?", [(v,) for v in gone])
         sid = str(uuid.uuid4())
         for key, value in (("server", sid), ("restored_from", old), ("restored_version", str(newest)),
                            ("restored_at", time.strftime("%Y-%m-%dT%H:%M:%S%z"))):
@@ -292,4 +304,4 @@ def restore(copy, data):
         live = len(st.db.execute("SELECT 1 FROM files WHERE deleted = 0").fetchall())
     finally:
         st.close()
-    return {"server": sid, "restored_from": old, "newest": newest, "files": live}
+    return {"server": sid, "restored_from": old, "newest": newest, "files": live, "missing": missing}

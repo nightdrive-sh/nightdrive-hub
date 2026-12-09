@@ -15,6 +15,8 @@ import fcntl
 import hashlib
 import os
 import sqlite3
+import stat
+import sys
 import tempfile
 import threading
 import time
@@ -274,6 +276,7 @@ class Store:
             cur = self._current(coll, path)
             if cur and not cur.deleted and cur.hash == upload.hash:
                 self.db.execute("ROLLBACK")
+                self._mend(coll, cur, upload.tmp)
                 return cur, False       # already the live content: a retry, or the same file from another device
             if base != (cur.version if cur else 0):
                 raise Conflict(cur)
@@ -296,6 +299,20 @@ class Store:
         fsync_dir(os.path.dirname(hist))
         self._show(coll, path, upload.tmp)
         return entry, True
+
+    def _mend(self, coll, entry, tmp):
+        """The live version's content sent again (its hash checked on receipt) gives back a history file that was
+        lost, and files/ when that has nothing in its place (#4681)."""
+        hist = self.history_path(coll, entry)
+        if os.path.isfile(hist):
+            return
+        os.makedirs(os.path.dirname(hist), exist_ok=True)
+        os.link(tmp, hist)
+        fsync_dir(os.path.dirname(hist))
+        if not os.path.lexists(self.file_path(coll, entry.path)):
+            shown = os.path.join(self.tmp, "mend-" + uuid.uuid4().hex)
+            os.link(hist, shown)
+            self._show(coll, entry.path, shown)
 
     def delete(self, coll, path, base):
         """(entry, changed): a tombstone. Raises Conflict, or KeyError when there is no such file."""
@@ -371,7 +388,11 @@ class Store:
             folder = os.path.dirname(folder)
 
     def settle(self):
-        """Bring files/ in line with the versions after a stop between a commit and its rename."""
+        """Bring files/ in line with the versions after a stop between a commit and its rename. A live version whose
+        history file is gone (a disk fault, space freed by hand) is taken back from files/ when that still has its
+        content, and otherwise left as it is: the rest of the Hub starts and serves, a read of that file answers
+        `damaged`, and hub doctor names it (#4681). Returns how many are lost."""
+        lost = found_back = 0
         with self.lock:
             found = self.db.execute(
                 "SELECT collection, path, version, hash, size, deleted FROM files").fetchall()
@@ -384,10 +405,42 @@ class Store:
                         self._hide(coll, e.path)
                     continue
                 hist = self.history_path(coll, e)
+                if not os.path.isfile(hist):
+                    if _holds(dest, e):
+                        os.makedirs(os.path.dirname(hist), exist_ok=True)
+                        os.link(dest, hist, follow_symlinks=False)
+                        fsync_dir(os.path.dirname(hist))
+                        found_back += 1
+                    else:
+                        lost += 1
+                    continue
                 if not (os.path.exists(dest) and os.path.samefile(dest, hist)):
                     tmp = os.path.join(self.tmp, "settle-" + uuid.uuid4().hex)
                     os.link(hist, tmp)
                     self._show(coll, e.path, tmp)
+        # Counts only: a file's name would name people's files in the journal
+        if found_back:
+            print("hub: %d history files were missing and are taken back from files/" % found_back,
+                  file=sys.stderr, flush=True)
+        if lost:
+            print("hub: %d live files have lost their content: hub doctor names them" % lost,
+                  file=sys.stderr, flush=True)
+        return lost
+
+
+def _holds(path, entry):
+    """Whether `path` is a plain file (no link) with the version's content, by size and sha256."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size != entry.size:
+        return False
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(CHUNK), b""):
+            h.update(chunk)
+    return h.hexdigest() == entry.hash
 
 
 def _mkstemp(folder):

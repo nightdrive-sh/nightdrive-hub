@@ -165,6 +165,7 @@ Other failures answer `{"error": "<code>", "message": "…"}`:
 | 409 | `offset` | an upload's piece that doesn't start where the Hub's received bytes end |
 | 413 | `too_large` | a write's body over 64 MiB, an upload's piece over its `chunk`, or its `Hub-Size` over 64 GiB |
 | 416 | `range` | a read's `Range` past the end of the file |
+| 500 | `damaged` | a read of a file whose content the Hub has lost (a disk fault; `hub doctor` names it): that file's trouble alone, which the client skips while it syncs the rest |
 | 500 | `internal` | a failure the Hub didn't expect; its message names nothing, and the client tries again later |
 | 503 | `busy` | the Hub serves too many connections (Limits); `Retry-After` says when to try again |
 | 507 | `full` | the Hub's disk would be left under its floor, or 32 uploads are unfinished (Limits) |
