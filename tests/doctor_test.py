@@ -36,6 +36,25 @@ class DoctorTest(Base):
         self.assertEqual(self.kinds(), [("damaged", "a.ics"), ("leftover", "99-z.ics"), ("stray", "mine.txt"),
                                         ("view", "b.ics"), ("view", "c.ics")])
 
+    def test_a_write_while_it_hashes_isnt_a_leftover(self):
+        # The versions are read first and the history listed last: a write between them is the Hub's, not a stop's
+        # leftover (#4685). An upload's file may be older than the check, so its row is what tells.
+        self.put("a.ics", 0, "one")
+        hash_ = doctor._hash
+        wrote = []
+
+        def hash_and_write(path):
+            if not wrote:
+                wrote.append(self.put("b.ics", 0, "bee"))
+                hist = self.s.history_path("tasks", wrote[0])
+                os.utime(hist, (time.time() - 3600,) * 2)
+            return hash_(path)
+        doctor._hash = hash_and_write
+        try:
+            self.assertEqual(self.kinds(), [])
+        finally:
+            doctor._hash = hash_
+
     def test_fix_needs_the_hub_stopped_and_moves_hand_edits_aside(self):
         self.put("b.ics", 0, "bee")
         files = os.path.join(self.data, "tasks", "files")

@@ -37,6 +37,7 @@ def check(data):
     data = os.path.abspath(data)
     if not os.path.isfile(os.path.join(data, "hub.db")):
         raise FileNotFoundError("No Hub in %s (no hub.db)" % data)
+    started = time.time()
     db = rows.harden(sqlite3.connect("file:%s?mode=ro" % os.path.join(data, "hub.db"), uri=True, timeout=30))
     out = []
 
@@ -49,9 +50,7 @@ def check(data):
         except rows.BadRow as e:
             problem("damaged", None, "hub.db", str(e))
             return out
-        pruned = "pruned" in [r[1] for r in db.execute("PRAGMA table_info(history)")]
-        kept_rows = db.execute("SELECT version, collection, path, hash, size FROM history WHERE deleted = 0%s"
-                          % (" AND pruned = 0" if pruned else "")).fetchall()
+        kept_rows = _kept_rows(db)
         kept = set()
         for version, coll, path, digest, size in kept_rows:
             name = names.history_name(version, path)
@@ -88,12 +87,39 @@ def check(data):
                     rel = os.path.relpath(os.path.join(d, n), top).replace(os.sep, "/")
                     if (coll, rel) not in live:
                         problem("stray", coll, rel, "in files/ but not one of the Hub's files")
+    # The history files are listed last, after minutes of hashing on a big Hub: one written meanwhile (its row read
+    # above before it was made) isn't a leftover. So the rows are read again after the listing, and a file newer than
+    # this check is left out, whose row may be on its way still (the file comes first, then the row) (#4685).
+    unknown = []
+    for coll in sorted(os.listdir(data)):
         hdir = os.path.join(data, coll, "history")
         if os.path.isdir(hdir):
-            for n in sorted(os.listdir(hdir)):
-                if (coll, n) not in kept:
-                    problem("leftover", coll, n, "a history file no version points to")
+            unknown += [(coll, n) for n in sorted(os.listdir(hdir)) if (coll, n) not in kept]
+    if unknown:
+        db = rows.harden(sqlite3.connect("file:%s?mode=ro" % os.path.join(data, "hub.db"), uri=True, timeout=30))
+        try:
+            kept |= {(coll, names.history_name(version, path)) for version, coll, path, _, _ in _kept_rows(db)}
+        finally:
+            db.close()
+    for coll, n in unknown:
+        if (coll, n) not in kept and not _newer(os.path.join(data, coll, "history", n), started):
+            problem("leftover", coll, n, "a history file no version points to")
     return out
+
+
+def _kept_rows(db):
+    """(version, collection, path, hash, size) of every version the Hub still keeps."""
+    pruned = "pruned" in [r[1] for r in db.execute("PRAGMA table_info(history)")]
+    return db.execute("SELECT version, collection, path, hash, size FROM history WHERE deleted = 0%s"
+                      % (" AND pruned = 0" if pruned else "")).fetchall()
+
+
+def _newer(path, started):
+    """Whether path was written since `started` (gone meanwhile counts as new: not a leftover to report)."""
+    try:
+        return os.path.getmtime(path) >= started
+    except OSError:
+        return True
 
 
 def fix(data, found):
