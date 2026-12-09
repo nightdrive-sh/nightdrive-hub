@@ -17,8 +17,9 @@ from hub import access, http as hub_http, store  # noqa: E402
 class TempHub:
     """A running Hub: `request()` speaks to it, `close()` stops it and removes its data."""
 
-    def __init__(self):
-        self.dir = tempfile.mkdtemp(prefix="hub-test-")
+    def __init__(self, folder=None):
+        """`folder`: an earlier TempHub's dir, its Hub started again on the same data (stop() first)."""
+        self.dir = folder or tempfile.mkdtemp(prefix="hub-test-")
         self.data = os.path.join(self.dir, "data")
         self.store = store.Store(self.data)
         self.access = access.Local(0)
@@ -45,10 +46,14 @@ class TempHub:
         status, hdrs, data = self.request(method, url, body, headers)
         return status, json.loads(data) if data else None
 
-    def close(self):
+    def stop(self):
+        """Stops it and leaves its data, for a TempHub(folder) to start again."""
         self.server.shutdown()
         self.server.server_close()
         self.store.close()
+
+    def close(self):
+        self.stop()
         shutil.rmtree(self.dir, ignore_errors=True)
 
 

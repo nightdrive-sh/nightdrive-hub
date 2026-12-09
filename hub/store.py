@@ -40,18 +40,23 @@ CREATE INDEX IF NOT EXISTS history_by_path ON history (collection, path, version
 CREATE INDEX IF NOT EXISTS history_by_hash ON history (hash);
 """
 # Added after the first Hubs were made: (table, column, its definition), put in by Store() where missing
-COLUMNS = [("history", "pruned", "INTEGER NOT NULL DEFAULT 0")]
+COLUMNS = [("history", "pruned", "INTEGER NOT NULL DEFAULT 0"),
+           # The hash of a version whose content was lost when this one was written or deleted on it (#4916)
+           ("files", "replaced_lost", "TEXT")]
 
 Entry = collections.namedtuple("Entry", "path version hash size deleted")
+# A changes row: an Entry, and the hash of the lost version it was made on (None: none was)
+Change = collections.namedtuple("Change", Entry._fields + ("replaced_lost",))
 Upload = collections.namedtuple("Upload", "tmp hash size")
 
 
 class Conflict(Exception):
-    """The base version isn't the current one. `entry` is the current state, None when the Hub has no such file."""
+    """The base version isn't the current one. `entry` is the current state, None when the Hub has no such file;
+    `collection` the file's, to read its content for the answer."""
 
-    def __init__(self, entry):
+    def __init__(self, entry, collection=None):
         super().__init__("conflict")
-        self.entry = entry
+        self.entry, self.collection = entry, collection
 
 
 class Clash(Exception):
@@ -124,6 +129,9 @@ class Store:
         self.news = threading.Condition(threading.Lock())
         self.generation = 0
         self.closing = False
+        # (collection, path): version of the live versions found with their history file lost (settle, a read):
+        # the changes answer lists them as damaged, so a device that has the content sends it again (#4916)
+        self.lost = {}
         # One connection behind the lock: the Hub serves one person, and one writer at a time is what keeps versions
         # in order anyway. isolation_level=None so the transactions below are exactly the ones written.
         self.db = connect(self.data)
@@ -183,9 +191,9 @@ class Store:
         """(entries, cursor, more): the paths changed after `since`, oldest first, each with its state now."""
         with self.lock:
             found = self.db.execute(
-                "SELECT path, version, hash, size, deleted FROM files WHERE collection = ? AND version > ? "
-                "ORDER BY version LIMIT ?", (coll, since, limit + 1)).fetchall()
-        entries = [_entry(r) for r in found[:limit]]
+                "SELECT path, version, hash, size, deleted, replaced_lost FROM files WHERE collection = ? "
+                "AND version > ? ORDER BY version LIMIT ?", (coll, since, limit + 1)).fetchall()
+        entries = [Change(r[0], r[1], r[2], r[3], bool(r[4]), r[5]) for r in found[:limit]]
         return entries, (entries[-1].version if entries else since), len(found) > limit
 
     def wait_changes(self, coll, since, limit, wait):
@@ -224,6 +232,32 @@ class Store:
             if os.path.isfile(hist):
                 return hist
         return None
+
+    def has_content(self, coll, entry):
+        """Whether a live version's history file is there; one that isn't is remembered as lost (damaged())."""
+        if os.path.isfile(self.history_path(coll, entry)):
+            return True
+        with self.lock:
+            self.lost[(coll, entry.path)] = entry.version
+        return False
+
+    def damaged(self, coll):
+        """The live versions in `coll` whose content is lost, oldest first: those still live and still lost, the rest
+        forgotten (written again, deleted, or sent again: _mend)."""
+        with self.lock:
+            out = []
+            if self.closing:
+                return out      # a waiting request answered as the database closes
+            for key, version in sorted(self.lost.items(), key=lambda kv: kv[1]):
+                if key[0] != coll:
+                    continue
+                cur = self._current(coll, key[1])
+                if cur and not cur.deleted and cur.version == version \
+                        and not os.path.isfile(self.history_path(coll, cur)):
+                    out.append(cur)
+                else:
+                    del self.lost[key]
+            return out
 
     def collections(self):
         with self.lock:
@@ -279,15 +313,16 @@ class Store:
                 self._mend(coll, cur, upload.tmp)
                 return cur, False       # already the live content: a retry, or the same file from another device
             if base != (cur.version if cur else 0):
-                raise Conflict(cur)
+                raise Conflict(cur, coll)
             self._check_clash(coll, path)
+            replaced = self._lost_hash(coll, cur)
             entry = Entry(path, self._next_version(), upload.hash, upload.size, False)
             hist = self.history_path(coll, entry)
             os.makedirs(os.path.dirname(hist), exist_ok=True)
             _unlink(hist)       # a stray from a stop before an earlier commit: that version was never given out
             os.link(upload.tmp, hist)
             try:
-                self._record(coll, entry)
+                self._record(coll, entry, replaced)
                 self.db.execute("COMMIT")
             except BaseException:
                 _unlink(hist)
@@ -326,9 +361,9 @@ class Store:
                     self.db.execute("ROLLBACK")
                     return cur, False
                 if base != cur.version:
-                    raise Conflict(cur)
+                    raise Conflict(cur, coll)
                 entry = Entry(path, self._next_version(), None, 0, True)
-                self._record(coll, entry)
+                self._record(coll, entry, self._lost_hash(coll, cur))
                 self.db.execute("COMMIT")
             except BaseException:
                 if self.db.in_transaction:
@@ -355,13 +390,21 @@ class Store:
         if self.db.execute(live + "substr(path, 1, ?) = ? LIMIT 1", (coll, len(prefix), prefix)).fetchone():
             raise Clash("'%s' is a folder" % path)
 
-    def _record(self, coll, e):
+    def _lost_hash(self, coll, cur):
+        """cur's hash when its content is lost (a write or deletion is made on it), else None. The change says it, so
+        a device whose file is still that content keeps it rather than take this one over it as a plain update: it
+        may be the last copy there is (#4916)."""
+        if cur is None or cur.deleted or os.path.isfile(self.history_path(coll, cur)):
+            return None
+        return cur.hash
+
+    def _record(self, coll, e, replaced_lost=None):
         self.db.execute(
             "INSERT INTO history (version, collection, path, hash, size, deleted, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (e.version, coll, e.path, e.hash, e.size, int(e.deleted), time.time()))
         self.db.execute(
-            "INSERT OR REPLACE INTO files (collection, path, version, hash, size, deleted) VALUES (?, ?, ?, ?, ?, ?)",
-            (coll, e.path, e.version, e.hash, e.size, int(e.deleted)))
+            "INSERT OR REPLACE INTO files (collection, path, version, hash, size, deleted, replaced_lost) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)", (coll, e.path, e.version, e.hash, e.size, int(e.deleted), replaced_lost))
 
     # The files/ view
 
@@ -413,6 +456,7 @@ class Store:
                         found_back += 1
                     else:
                         lost += 1
+                        self.lost[(coll, e.path)] = e.version
                     continue
                 if not (os.path.exists(dest) and os.path.samefile(dest, hist)):
                     tmp = os.path.join(self.tmp, "settle-" + uuid.uuid4().hex)

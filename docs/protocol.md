@@ -84,6 +84,21 @@ network on the way takes the quiet connection for a dead one; the client's own t
 Because every write is made one at a time, a version is never seen before a smaller one in the same collection: a
 client that saw version 9 has seen everything up to 9.
 
+Every answer also has `damaged`: the live files whose content the Hub has found lost (on its start, or by a read or
+write of them since; `hub doctor` names them all), whatever `since`, oldest first, at most 5000:
+
+```json
+"damaged": [{"path": "c.md", "version": 5, "hash": "…", "size": 80}]
+```
+
+A client that has that file with the same hash sends it again (a write with `base` set to that version, or an
+upload), which gives the Hub its content back and drops it from the list. One that has another content writes it as
+usual; a read of a damaged file answers `500 damaged`. A Hub from before this has no `damaged`.
+
+A version written or deleted on a damaged one has `"replaced_lost": "<its hash>"` in its row. A client whose file is
+still that content (the last copy of it, perhaps) keeps it as a conflict, not as an older version the new one replaces:
+both kept, or its file brought back over the deletion.
+
 ### Read a file: `GET /v1/c/<collection>/files/<path>`
 
 - `200`: the content, `Content-Type: application/octet-stream`, with `Hub-Version` and `Hub-Hash`.
@@ -108,14 +123,17 @@ blind overwrite. A client may send `Hub-Hash` (the body's hash) and the Hub refu
 - `409`: `base` isn't the current version: someone else wrote or deleted it first. The answer is the current state
   exactly as a read gives it (content, `Hub-Version`, `Hub-Hash`, or `Hub-Deleted: 1` and an empty body;
   `Hub-Version: 0` and an empty body when the Hub has no such file, e.g. a new Hub), so the client can merge without
-  asking again, and then writes the result with `base` set to that version.
+  asking again, and then writes the result with `base` set to that version. When the current version is a damaged
+  one (its content lost), the answer is its headers alone with `Hub-Damaged: 1` and an empty body: there is nothing
+  to merge with, so the client writes its own content with `base` set to that version.
 
 ### Delete a file: `DELETE /v1/c/<collection>/files/<path>?base=N`
 
 Leaves a tombstone. `base` works as for a write, so a deletion never wins over an edit it hadn't seen.
 
 - `200` `{"version": 13, "changed": true}`: deleted. `changed: false`: it was already deleted.
-- `409`: as for a write.
+- `409`: as for a write (`Hub-Damaged: 1` and no content when the current version is damaged: the client deletes
+  again on that version).
 - `404`: there is no such file.
 
 The Hub forgets nothing: the old content stays in its history.

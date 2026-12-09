@@ -128,7 +128,7 @@ class HttpTest(unittest.TestCase):
         self.hub.store._announce(closing=True)
         t.join(5)
         self.assertFalse(t.is_alive())
-        self.assertEqual(got["r"], (200, {"changes": [], "cursor": 0, "more": False}))
+        self.assertEqual(got["r"], (200, {"changes": [], "cursor": 0, "more": False, "damaged": []}))
 
     def test_file_names_stay_out_of_the_log(self):
         with mock.patch("sys.stderr") as err:

@@ -77,7 +77,9 @@ checks its own the same way on start: a database from elsewhere can't lead it to
 
 A version whose history file is lost (a disk fault, space freed by hand) stops nothing else. On start the Hub takes it
 back from `files/` when that still has its content, and otherwise serves the rest: a read of that file answers
-`damaged`, which the device skips, and `doctor` names it. A copy without it restores the rest and lists what is missing.
+`damaged`, which the device skips, and `doctor` names it. Every changes answer lists it, so a device that has the same
+content sends it again and mends it; a device with an edit or deletion on an older version makes it over the lost one.
+A copy without it restores the rest and lists what is missing.
 
 `install-server.sh` sets up `nightdrive-hub-nightly.timer` (03:30): prune, backup to `~/nightdrive-hub-backup`
 (`--backup DIR`), doctor. A run that finds a problem fails, so `systemctl --user --failed` shows it. The copy is on the

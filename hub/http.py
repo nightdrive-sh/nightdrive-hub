@@ -91,18 +91,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _state(self, status, coll, entry, start=None, body=True):
         """A file's state as a read gives it: content and its version, a tombstone, or nothing (version 0). With
-        `start`, the content from that byte on (206, Range); without `body`, the headers alone (an upload's 409)."""
+        `start`, the content from that byte on (206, Range); without `body`, the headers alone (an upload's 409). A
+        409 of a version whose content is lost is its headers alone with Hub-Damaged: 1, so the client can write over
+        it or send the same content again, which mends it (#4916); a read of it is 500 damaged."""
         if entry is None:
             return self._head(status, 0, "application/octet-stream", {"Hub-Version": "0"})
         if entry.deleted:
             return self._head(status, 0, "application/octet-stream",
                               {"Hub-Version": str(entry.version), "Hub-Deleted": "1"})
         hdrs = {"Hub-Version": str(entry.version), "Hub-Hash": entry.hash}
+        if status == 409 and not self.store.has_content(coll, entry):
+            hdrs["Hub-Damaged"] = "1"
+            return self._head(status, 0, "application/octet-stream", hdrs)
         if not body:
             return self._head(status, 0, "application/octet-stream", hdrs)
         try:
             f = open(self.store.content_path(coll, entry), "rb")
         except FileNotFoundError:
+            self.store.has_content(coll, entry)     # remembered as lost: the changes answer lists it
             # Its history file is lost (hub doctor: damaged). This file's trouble alone: the client skips it and
             # syncs the rest (#4681). The journal gets no name, as for any failure
             print("hub: a read found its content lost (hub doctor)", file=sys.stderr, flush=True)
@@ -236,9 +242,13 @@ class Handler(BaseHTTPRequestHandler):
             entries, cursor, more = self.store.wait_changes(coll, since, limit, wait)
         else:
             entries, cursor, more = self.store.changes(coll, since, limit)
-        self._json(200, {"changes": [{"path": e.path, "version": e.version, "hash": e.hash, "size": e.size,
-                                      "deleted": e.deleted} for e in entries],
-                         "cursor": cursor, "more": more})
+        # Every answer lists the live versions whose content is lost, whatever `since`: a device that saw them long
+        # ago and has the same content sends it again, which mends them (#4916)
+        damaged = self.store.damaged(coll)[:MAX_LIMIT]
+        self._json(200, {"changes": [_change(e) for e in entries],
+                         "cursor": cursor, "more": more,
+                         "damaged": [{"path": e.path, "version": e.version, "hash": e.hash, "size": e.size}
+                                     for e in damaged]})
 
     def _file(self, method, coll, raw, query):
         path = _path(raw)
@@ -320,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     entry, changed = self.uploads.commit(up, base)
                 except store_mod.Conflict as c:
-                    return self._state(409, None, c.entry, body=False)
+                    return self._state(409, c.collection, c.entry, body=False)
                 except store_mod.Clash as e:
                     raise Fail(400, "path_clash", str(e))
                 return self._json(200, {"version": entry.version, "hash": entry.hash, "size": entry.size,
@@ -349,6 +359,14 @@ class Handler(BaseHTTPRequestHandler):
             raise Fail(409, "offset", "The Hub has %d bytes: go on from there" % e.received, received=e.received)
         except uploads_mod.Refused as e:
             raise Fail(400, "bad_request", str(e))
+
+
+def _change(e):
+    """A changes row; replaced_lost only when the version was made on one whose content was lost (#4916)."""
+    row = {"path": e.path, "version": e.version, "hash": e.hash, "size": e.size, "deleted": e.deleted}
+    if e.replaced_lost:
+        row["replaced_lost"] = e.replaced_lost
+    return row
 
 
 def _path(raw):
