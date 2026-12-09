@@ -23,6 +23,9 @@ It makes `~/nightdrive-hub` (700), a systemd user service on a Unix socket, a ni
 `nightdrive hub join`. Two things need
 sudo once, and it prints them when they're missing: `loginctl enable-linger` (the Hub runs while you're logged out) and
 `tailscale serve` (Tailscale lets only root serve a Unix socket). It stops rather than take a port something else uses.
+Run again (to update the code), it keeps the installed Hub's data folder, nightly copy, owner and port for each option
+not given and says what a given one changes; moving the Hub to another data folder needs `--switch-data`, as the
+devices see a different Hub there. Its checks come before it changes anything.
 
 Both services run sandboxed (`systemd-analyze --user security nightdrive-hub`): they may write only the data folder,
 the socket's folder and the nightly copy, have no network but Unix sockets, and a system call filter. The file system

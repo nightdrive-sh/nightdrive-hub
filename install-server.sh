@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Install Nightdrive Hub on this machine for its own user, and put it on the user's tailnet.
 #
-#   ./install-server.sh [--port 8470] [--data ~/nightdrive-hub] [--backup ~/nightdrive-hub-backup] [--owner LOGIN]
-#                       [--dry-run]
+#   ./install-server.sh [--port 8470] [--data ~/nightdrive-hub] [--backup ~/nightdrive-hub-backup]
+#                       [--owner LOGIN | --no-owner] [--switch-data] [--dry-run]
 #   ./install-server.sh --uninstall [--dry-run]
 #
 # Runs from a checkout of this repo, as the user whose Hub it is (never root), and may be run again: it only does
-# what isn't done yet. It says what it does, step by step. What needs sudo it prints for the user to run: linger, and
+# what isn't done yet. Run again, it keeps what the installed Hub has (its data folder, copy, owner and port) for
+# each option not given, says what a given one changes, and moves the Hub to another data folder only with
+# --switch-data, as that is a different Hub to the devices. Its checks come before it changes anything. It says what it does, step by step. What needs sudo it prints for the user to run: linger, and
 # tailscale serve (Tailscale lets only root serve a Unix socket, even to its operator). It never touches another
 # service: an HTTPS port that tailscale serve or a program already uses stops it.
 #
@@ -34,15 +36,19 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OWNER=""
 DRY=0
 UNINSTALL=0
+SWITCH_DATA=0
+GIVEN=" "                                   # the options given, as " port data backup owner "
 
-usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --port) PORT="$2"; shift ;;
-        --data) DATA="$2"; shift ;;
-        --backup) BACKUP="$2"; shift ;;
-        --owner) OWNER="$2"; shift ;;
+        --port) PORT="$2"; GIVEN="$GIVEN port "; shift ;;
+        --data) DATA="$2"; GIVEN="$GIVEN data "; shift ;;
+        --backup) BACKUP="$2"; GIVEN="$GIVEN backup "; shift ;;
+        --owner) OWNER="$2"; GIVEN="$GIVEN owner "; shift ;;
+        --no-owner) OWNER=""; GIVEN="$GIVEN owner " ;;
+        --switch-data) SWITCH_DATA=1 ;;
         --dry-run) DRY=1 ;;
         --uninstall) UNINSTALL=1 ;;
         -h|--help) usage ;;
@@ -59,6 +65,8 @@ run() {
     if [ "$DRY" = 1 ]; then note "would run: $*"; else note "\$ $*"; "$@"; fi
 }
 
+given() { case "$GIVEN" in *" $1 "*) return 0 ;; esac; return 1; }
+
 [ "$(id -u)" != 0 ] || die "run this as the Hub's own user, not root: the Hub is a user's service."
 [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "--port is a number 1-65535."
 case "$DATA" in /*) ;; *) DATA="$PWD/$DATA" ;; esac
@@ -71,6 +79,39 @@ esac
 [ "$DRY" = 0 ] || note "(dry run: nothing is changed)"
 
 have_tailscale() { command -v tailscale >/dev/null 2>&1; }
+
+# The HTTPS port tailscale serve passes to this Hub's socket, empty when none
+served_port() {
+    have_tailscale || return 0
+    tailscale serve status --json 2>/dev/null | SOCK="$SOCK" python3 -c '
+import json, os, sys
+want = "unix:" + os.environ["SOCK"]
+try:
+    cfg = json.loads(sys.stdin.read() or "{}")
+except ValueError:
+    cfg = {}
+ports = sorted(host.rsplit(":", 1)[-1] for host, web in (cfg.get("Web") or {}).items()
+               if any(h.get("Proxy") == want for h in (web.get("Handlers") or {}).values()))
+print(ports[0] if ports else "")' || true
+}
+
+# What the installed Hub has, read back from its units and tailscale serve: a run that doesn't name them keeps them.
+# Before, a run without them (an update) moved the Hub to an empty ~/nightdrive-hub, a different Hub to every device,
+# pointed the nightly copy at it and dropped the owner a tagged machine needs (#4683). The values were written in
+# "…" by this script, which lets none of them hold a quote.
+unit_arg() {  # FILE SED-EXPRESSION: the first ExecStart value it picks out
+    [ -f "$1" ] || return 0
+    sed -n "/^ExecStart=/s/$2/\\1/p" "$1" | head -n 1
+}
+HAD_DATA="$(unit_arg "$UNIT" '.* serve --data "\([^"]*\)".*')"
+HAD_OWNER="$(unit_arg "$UNIT" '.* serve .* --owner "\([^"]*\)".*')"
+[ -n "$HAD_DATA" ] || HAD_DATA="$(unit_arg "$UNITS/$NIGHTLY.service" '.* prune --data "\([^"]*\)".*')"
+HAD_BACKUP="$(unit_arg "$UNITS/$NIGHTLY.service" '.* backup --data "[^"]*" "\([^"]*\)".*')"
+HAD_PORT="$(served_port)"
+given port || PORT="${HAD_PORT:-$PORT}"
+given data || DATA="${HAD_DATA:-$DATA}"
+given backup || BACKUP="${HAD_BACKUP:-$BACKUP}"
+given owner || OWNER="${HAD_OWNER:-$OWNER}"
 
 # The serve config on PORT: "none", "ours" or what it serves now
 serve_state() {
@@ -133,6 +174,72 @@ for cand in python3 python3.14 python3.13 python3.12 python3.11 python3.10 pytho
 done
 [ -n "$PY" ] || die "no Python 3.9 or newer with sqlite3 found."
 note "$PY ($("$PY" -c 'import sys, sqlite3; print(sys.version.split()[0], "with SQLite", sqlite3.sqlite_version)'))"
+
+# Everything that can stop the run comes here, before anything is written or restarted: stopped later, it left a Hub
+# already moved or without its owner (#4683).
+say "What the installed Hub has, and what changes"
+if [ -f "$UNIT" ] && [ -z "$HAD_DATA" ]; then
+    die "$UNIT doesn't say where the Hub's data is (--data \"…\" in ExecStart). Say it: --data DIR"
+fi
+if [ -z "$HAD_DATA" ]; then
+    note "no Hub installed yet"
+elif [ "$DATA" != "$HAD_DATA" ] && [ "$SWITCH_DATA" = 0 ]; then
+    die "the installed Hub's data is in $HAD_DATA, not $DATA.
+   A Hub on another data folder is a different Hub to the devices: they stop syncing until each joins it again.
+   To keep the Hub, run this without --data. To switch it to $DATA all the same, add --switch-data."
+elif [ "$DATA" != "$HAD_DATA" ]; then
+    note "data: $HAD_DATA -> $DATA (--switch-data; $HAD_DATA is left as it is, and every device joins again)"
+else
+    note "data: $DATA"
+fi
+if [ -n "$HAD_BACKUP" ] && [ "$BACKUP" != "$HAD_BACKUP" ]; then
+    note "nightly copy: $HAD_BACKUP -> $BACKUP ($HAD_BACKUP is left as it is)"
+elif [ -n "$HAD_DATA" ]; then
+    note "nightly copy: $BACKUP"
+fi
+if [ -n "$HAD_DATA" ] && [ "$OWNER" != "$HAD_OWNER" ]; then
+    nobody="the machine's Tailscale user"
+    note "owner: ${HAD_OWNER:-$nobody} -> ${OWNER:-$nobody}"
+elif [ -n "$OWNER" ]; then
+    note "owner: $OWNER"
+fi
+if [ -n "$HAD_PORT" ] && [ "$PORT" != "$HAD_PORT" ]; then
+    note "port: $HAD_PORT -> $PORT (devices join the new address; port $HAD_PORT's serve stays until"
+    note "    sudo tailscale serve --https=$HAD_PORT off)"
+elif [ -n "$HAD_PORT" ]; then
+    note "port: $PORT"
+fi
+
+say "Tailscale"
+have_tailscale || die "Tailscale isn't installed. Install it (tailscale.com/download), log in, and run this again."
+read -r TS_NAME TS_TAGGED TS_CERT < <(tailscale status --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    s = json.load(sys.stdin)
+    me = s["Self"]
+    ok = s.get("BackendState") == "Running"
+    print(me["DNSName"].rstrip(".") if ok else "-", "yes" if me.get("Tags") else "no",
+          "yes" if s.get("CertDomains") else "no")
+except Exception:
+    print("- no no")') || true
+[ "${TS_NAME:--}" != - ] || die "Tailscale isn't connected here (tailscale status). Log in, and run this again."
+[ "$TS_CERT" = yes ] || die "the tailnet has no HTTPS certificates. Turn them on in Tailscale's admin console
+   (DNS > HTTPS Certificates), and run this again."
+if [ "$TS_TAGGED" = yes ] && [ -z "$OWNER" ]; then
+    die "this machine is tagged, so it has no Tailscale user to let in. Say whose Hub it is: --owner you@example.com"
+fi
+URL="https://$TS_NAME:$PORT"
+state="$(serve_state)"
+case "$state" in
+    ours|none) ;;
+    *) die "tailscale serve already uses port $PORT for something else ($state). Pick another: --port N" ;;
+esac
+# serve answers on the tailnet address in place of anything listening there: don't hide a program's port
+if [ "$state" = none ] && ss -ltnH "sport = :$PORT" 2>/dev/null | grep -q .; then
+    die "a program here already listens on port $PORT; tailscale serve would hide it on the tailnet.
+   Pick another: --port N"
+fi
+note "$TS_NAME, HTTPS port $PORT: $([ "$state" = ours ] && echo "the Hub's already" || echo "free")"
 
 say "The data folder, $DATA, for this user alone (700)"
 if [ -d "$DATA" ]; then
@@ -294,42 +401,15 @@ else
 fi
 
 say "On the tailnet: tailscale serve, HTTPS port $PORT"
-have_tailscale || die "Tailscale isn't installed. Install it (tailscale.com/download), log in, and run this again."
-read -r TS_NAME TS_TAGGED TS_CERT < <(tailscale status --json 2>/dev/null | python3 -c '
-import json, sys
-try:
-    s = json.load(sys.stdin)
-    me = s["Self"]
-    ok = s.get("BackendState") == "Running"
-    print(me["DNSName"].rstrip(".") if ok else "-", "yes" if me.get("Tags") else "no",
-          "yes" if s.get("CertDomains") else "no")
-except Exception:
-    print("- no no")') || true
-[ "${TS_NAME:--}" != - ] || die "Tailscale isn't connected here (tailscale status). Log in, and run this again."
-[ "$TS_CERT" = yes ] || die "the tailnet has no HTTPS certificates. Turn them on in Tailscale's admin console
-   (DNS > HTTPS Certificates), and run this again."
-if [ "$TS_TAGGED" = yes ] && [ -z "$OWNER" ]; then
-    die "this machine is tagged, so it has no Tailscale user to let in. Say whose Hub it is: --owner you@example.com"
+if [ "$state" = ours ]; then
+    note "already serving $URL"
+elif ! run tailscale serve --bg --https="$PORT" "unix:$SOCK"; then
+    note "Tailscale lets only root serve a Unix socket. Run it yourself, once:"
+    note "    sudo tailscale serve --bg --https=$PORT unix:$SOCK"
+    note "(It passes HTTPS on port $PORT, from your tailnet only, to the Hub. The setting stays over reboots.)"
+    note "Then run this again to check."
+    exit 0
 fi
-URL="https://$TS_NAME:$PORT"
-state="$(serve_state)"
-case "$state" in
-    ours) note "already serving $URL" ;;
-    none)
-        # serve answers on the tailnet address in place of anything listening there: don't hide a program's port
-        if ss -ltnH "sport = :$PORT" 2>/dev/null | grep -q .; then
-            die "a program here already listens on port $PORT; tailscale serve would hide it on the tailnet.
-   Pick another: --port N"
-        fi
-        if ! run tailscale serve --bg --https="$PORT" "unix:$SOCK"; then
-            note "Tailscale lets only root serve a Unix socket. Run it yourself, once:"
-            note "    sudo tailscale serve --bg --https=$PORT unix:$SOCK"
-            note "(It passes HTTPS on port $PORT, from your tailnet only, to the Hub. The setting stays over reboots.)"
-            note "Then run this again to check."
-            exit 0
-        fi ;;
-    *) die "tailscale serve already uses port $PORT for something else ($state). Pick another: --port N" ;;
-esac
 
 say "Checking it answers"
 if [ "$DRY" = 1 ]; then
