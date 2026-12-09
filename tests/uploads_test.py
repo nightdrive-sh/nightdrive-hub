@@ -144,6 +144,18 @@ class UploadsStoreTest(unittest.TestCase):
         self.assertRaises(uploads.Refused, self.up.piece, self.up.start("recorder", "x.wav", sha(b"recording"),
                                                                        9)["upload"], 9, _Stream(b"!"), 1)
 
+    def test_damaged_known_content_is_sent_again(self):
+        # A history file of the same content that rotted: the upload takes the bytes, not the rot (#4685)
+        self.hub.request("PUT", "/v1/c/recorder/files/old.wav?base=0", b"recording")
+        hist = os.path.join(self.hub.data, "recorder", "history", "1-old.wav")
+        with open(hist, "r+b") as f:
+            f.write(b"R")
+        u = self.up.start("recorder", "new.wav", sha(b"recording"), 9)
+        self.assertEqual(u["received"], 0)
+        self.assertEqual(self.up.piece(u["upload"], 0, _Stream(b"recording"), 9), 9)
+        entry, changed = self.up.commit(u["upload"], 0)
+        self.assertEqual((entry.version, entry.hash), (2, sha(b"recording")))
+
     def test_doctor_and_backup_leave_unfinished_uploads_alone(self):
         self.hub.request("PUT", "/v1/c/recorder/files/a.wav?base=0", b"a")
         self.up.start("recorder", "b.wav", sha(b"bb"), 2)

@@ -222,14 +222,17 @@ class Store:
 
     def known(self, hash_, size):
         """The history file of a version with this content the Hub still keeps, or None (uploads.py: an upload of
-        content the Hub has starts complete)."""
+        content the Hub has starts complete). Checked by its hash: a damaged one (a disk fault, a hand edit) would have
+        every upload of the content start complete from it and its commit refused, again on every try, so the content
+        could never be sent in pieces (#4685)."""
         with self.lock:
             found = self.db.execute(
                 "SELECT version, collection, path FROM history WHERE hash = ? AND size = ? AND deleted = 0 "
                 "AND pruned = 0 ORDER BY version DESC LIMIT 5", (hash_, size)).fetchall()
         for version, coll, path in found:
-            hist = self.history_path(coll, Entry(path, version, hash_, size, False))
-            if os.path.isfile(hist):
+            entry = Entry(path, version, hash_, size, False)
+            hist = self.history_path(coll, entry)
+            if _holds(hist, entry):
                 return hist
         return None
 

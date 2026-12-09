@@ -149,7 +149,8 @@ on from the last piece the Hub has. A client uses this for any file bigger than 
    no body. `200` `{"upload": "<id>", "received": R, "size": S, "chunk": C}`. An unfinished upload of the same
    collection, path, hash and size is the one answered, with the bytes it already has (`received`), so a client
    goes on from there without having kept the id. What arrived of a piece that broke off counts too. When the Hub already holds content with that hash (a recording renamed:
-   a write of a new path and a deletion of the old), the upload starts complete: `received` is the size.
+   a write of a new path and a deletion of the old), the upload starts complete: `received` is the size. Content
+   it holds damaged (its hash no longer matches) doesn't count: then the bytes are sent.
 2. **Pieces**: `PUT /v1/uploads/<id>?offset=K` with the bytes from `K` (`Content-Length` required, at most `chunk`).
    `200` `{"received": R}`. `K` must be what the Hub has received: otherwise `409` `{"error": "offset", "received":
    R}` and nothing is written, and the client goes on from `R`. Past `Hub-Size`: `400` `bad_request`. Over `chunk`:
