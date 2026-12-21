@@ -395,6 +395,14 @@ class LocalHandler(Handler):
 class LocalServer(limits.Gate, ThreadingHTTPServer):
     daemon_threads = True
 
+    def server_bind(self):
+        # HTTPServer.server_bind asks socket.getfqdn for server_name, a reverse lookup the Hub never uses; on macOS
+        # it can wait ~35 s in mDNS on every start (Companion's CI, Nightdrive #5620). Bind without it.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
 
 class SocketServer(limits.Gate, socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     """HTTP on a Unix socket, for tailscaled alone (access.py)."""

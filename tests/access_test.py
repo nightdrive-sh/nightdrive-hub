@@ -199,6 +199,17 @@ class LocalServerTest(unittest.TestCase):
         finally:
             hub.close()
 
+    def test_binds_without_a_name_lookup(self):
+        # HTTPServer.server_bind's socket.getfqdn waited ~35 s in mDNS on macOS (Nightdrive #5630)
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("getfqdn called")):
+            hub = helpers.TempHub()
+        try:
+            self.assertEqual(hub.server.server_port, hub.port)
+            self.assertEqual(hub.server.server_name, "127.0.0.1")
+            self.assertEqual(hub.request("GET", "/v1/info")[0], 200)
+        finally:
+            hub.close()
+
 
 if __name__ == "__main__":
     unittest.main()
