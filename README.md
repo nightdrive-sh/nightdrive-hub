@@ -109,3 +109,7 @@ python3 -m unittest discover -s tests -p '*_test.py'
 One test file per module. `tests/cases/*.json` are the protocol's shared cases, which the iOS client runs too; they
 are written by `tools/make_cases.py` (and `make_big_cases.py`, `make_tasks_cases.py`, `make_inbox_cases.py`), so
 change those and run them rather than editing the JSON.
+
+## License
+
+[MIT](LICENSE).
