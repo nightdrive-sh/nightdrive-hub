@@ -80,13 +80,12 @@ def serve(args):
         guard = access.Tailnet(access.Owner(args.owner), access.tailscaled_uid(sock))
         server = http.make_server(st, guard, sock=sock)
         where = sock + " (for tailscale serve)"
-    # systemd stops a service with SIGTERM: leave serve_forever the same way as Ctrl-C does
-    signal.signal(signal.SIGTERM, _stop)
+    # systemd stops a service with SIGTERM, a terminal with Ctrl-C: both end serve_forever between two connections
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda signum, frame: server.request_stop())
     print("hub: serving %s on %s, server %s" % (os.path.abspath(args.data), where, st.server_id), flush=True)
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         server.server_close()
     return 0

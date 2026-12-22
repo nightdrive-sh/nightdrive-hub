@@ -396,7 +396,33 @@ class LocalHandler(Handler):
     disable_nagle_algorithm = True
 
 
-class LocalServer(limits.Gate, ThreadingHTTPServer):
+class Stoppable:
+    """A server's mixin: request_stop(), safe in a signal handler, has serve_forever return within its poll (0.5 s).
+    The handler only sets a flag: an exception raised from it lands wherever the main thread is, and socketserver
+    swallows what comes out of taking a connection, so the Hub served on after SIGTERM (Nightdrive #5766).
+    shutdown() waits for serve_forever to end, so its own thread can't call it."""
+    _stop_asked = False
+
+    def request_stop(self):
+        self._stop_asked = True
+
+    def service_actions(self):      # on each pass of serve_forever's loop, outside what it swallows
+        super().service_actions()
+        if self._stop_asked:
+            raise Stopped
+
+    def serve_forever(self, poll_interval=0.5):
+        try:
+            super().serve_forever(poll_interval)
+        except Stopped:
+            pass
+
+
+class Stopped(Exception):
+    """Ends serve_forever's loop (Stoppable)."""
+
+
+class LocalServer(Stoppable, limits.Gate, ThreadingHTTPServer):
     daemon_threads = True
 
     def server_bind(self):
@@ -408,7 +434,7 @@ class LocalServer(limits.Gate, ThreadingHTTPServer):
         self.server_port = port
 
 
-class SocketServer(limits.Gate, socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+class SocketServer(Stoppable, limits.Gate, socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     """HTTP on a Unix socket, for tailscaled alone (access.py)."""
     daemon_threads = True
     request_queue_size = socket.SOMAXCONN   # tailscaled answers 502 rather than wait on a full backlog

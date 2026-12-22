@@ -46,6 +46,37 @@ class MainTest(unittest.TestCase):
             p.stdout.close()
             p.stderr.close()
 
+    def test_a_stop_while_a_connection_is_taken(self):
+        """The signal comes as the main thread has started a connection's thread and that has already ended: the stop
+        was swallowed there, and the Hub served on until systemd killed it (Nightdrive #5766)."""
+        code = ("import os, signal, sys, threading\n"
+                "from hub import main\n"
+                "start = threading.Thread.start\n"
+                "def started(self):\n"
+                "    start(self)\n"
+                "    self.join()\n"
+                "    os.kill(os.getpid(), signal.%s)\n"
+                "threading.Thread.start = started\n"
+                "sys.exit(main.main(sys.argv[1:]))\n")
+        for name in ("SIGTERM", "SIGINT"):
+            with self.subTest(signal=name):
+                p = subprocess.Popen([sys.executable, "-c", code % name, "serve", "--data",
+                                      os.path.join(self.dir, name), "--port", "0"], cwd=helpers.ROOT,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    port = int(re.search(r"127\.0\.0\.1:(\d+)", p.stdout.readline()).group(1))
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("GET", "/v1/info", headers={"Connection": "close"})
+                    self.assertEqual(c.getresponse().status, 200)
+                    c.close()
+                    self.assertEqual(p.wait(timeout=5), 0)
+                    self.assertEqual(p.stderr.read(), "")
+                finally:
+                    p.kill()
+                    p.wait()
+                    p.stdout.close()
+                    p.stderr.close()
+
     def test_bad_arguments(self):
         for args in (["serve"], ["serve", "--data", "x", "--port", "1", "--socket", "/tmp/s"],
                      ["serve", "--data", "x", "--port", "1", "--owner", "me@example.com"], []):

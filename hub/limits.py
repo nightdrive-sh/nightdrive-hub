@@ -104,7 +104,9 @@ class Gate:
             return
         try:
             super().process_request(request, client_address)
-        except BaseException:
+        except Exception:       # no thread was started, so none gives the slot back
+            # Not BaseException: an interrupt can come once the thread runs, which gives the slot back itself, and the
+            # second release's ValueError would then take the interrupt's place (Nightdrive #5766)
             self._slots.release()
             raise
 
