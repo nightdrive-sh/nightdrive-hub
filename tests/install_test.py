@@ -26,6 +26,19 @@ case " $* " in
 esac
 ''',
     "systemd-run": "#!/bin/sh\nexit 0\n",
+    # A repository is $STUBS/repo: "cat config" finds none until init. $STUBS/unreachable: the server turns us away
+    "restic": r'''#!/bin/sh
+echo "restic $*" >>"$STUBS/log"
+if [ -f "$STUBS/unreachable" ]; then
+    echo "subprocess ssh: box@backup-box: Permission denied (publickey)." >&2
+    echo "Fatal: unable to open repository: unable to start the sftp session" >&2
+    exit 1
+fi
+case " $* " in
+    *" cat config "*) [ -f "$STUBS/repo" ] || exit 10 ;;
+    *" init "*) touch "$STUBS/repo" ;;
+esac
+''',
     "loginctl": "#!/bin/sh\necho yes\n",
     "ss": "#!/bin/sh\nexit 0\n",
     "curl": "#!/bin/sh\necho '{\"hub\": true}'\n",
@@ -212,6 +225,57 @@ class Install(unittest.TestCase):
         self.assertIn("owner: you@x -> the machine's Tailscale user", out)
         with open(os.path.join(self.units, "nightdrive-hub.service")) as f:
             self.assertNotIn("--owner", f.read())
+
+    def unit(self, name):
+        with open(os.path.join(self.units, name)) as f:
+            return f.read()
+
+    def test_offsite_is_set_up_kept_and_ended(self):
+        repo, password = "sftp:backup-box:/home/hub", self.path(".config/nightdrive-hub/offsite-password")
+        out = self.install("--offsite", repo)
+        self.assertIn("Made the repository " + repo, out)
+        with open(password) as f:
+            secret = f.read().strip()
+        self.assertGreater(len(secret), 30)
+        self.assertNotIn(secret, out)
+        self.assertEqual(os.stat(password).st_mode & 0o777, 0o600)
+        unit = self.unit("nightdrive-hub-offsite.service")
+        self.assertIn('offsite run "%s" --repo "%s"' % (self.path("nightdrive-hub-backup"), repo), unit)
+        self.assertIn("AF_INET", unit)
+        # What needs a user namespace has ssh refuse root's /etc/ssh/ssh_config.d, so the copy would never go
+        self.assertIn("PrivateUsers=yes", self.unit("nightdrive-hub-nightly.service"))
+        for line in ("PrivateUsers", "ProtectSystem", "PrivateTmp", "ReadWritePaths"):
+            self.assertNotIn(line, unit)
+        self.assertNotIn(self.path("nightdrive-hub") + '"', unit)      # the live data isn't its business
+        self.assertIn("start nightdrive-hub-offsite.service", self.unit("nightdrive-hub-nightly.service"))
+        # An update keeps it, without asking the repository, which may be out of reach then
+        before, log = self.snapshot(), len(self.log())
+        open(os.path.join(self.stubs, "unreachable"), "w").close()
+        out = self.install()
+        self.assertEqual(self.snapshot(), before, out)
+        self.assertFalse([line for line in self.log()[log:] if line.startswith("restic")])
+        out = self.install("--no-offsite")
+        self.assertIn("%s -> none" % repo, out)
+        self.assertNotIn("nightdrive-hub-offsite.service", self.snapshot()[0])
+        self.assertNotIn("offsite", self.unit("nightdrive-hub-nightly.service"))
+        self.assertTrue(os.path.exists(password))
+
+    def test_offsite_out_of_reach_changes_nothing(self):
+        self.install()
+        before = self.snapshot()
+        open(os.path.join(self.stubs, "unreachable"), "w").close()
+        code, out = self.run_script("--offsite", "sftp:backup-box:/home/hub")
+        self.assertEqual(code, 1, out)
+        self.assertIn("Permission denied (publickey)", out)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(os.path.exists(self.path(".config/nightdrive-hub/offsite-password")))
+
+    def test_uninstall_removes_the_offsite_service(self):
+        self.install("--offsite", "/mnt/disk/hub")
+        code, out = self.run_script("--uninstall")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.snapshot()[0], {})
+        self.assertIn("/mnt/disk/hub", out)
 
     def test_uninstall_finds_the_port_and_data(self):
         self.install(*self.chosen())

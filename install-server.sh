@@ -2,7 +2,8 @@
 # Install Nightdrive Hub on this machine for its own user, and put it on the user's tailnet.
 #
 #   ./install-server.sh [--port 8470] [--data ~/nightdrive-hub] [--backup ~/nightdrive-hub-backup]
-#                       [--owner LOGIN | --no-owner] [--switch-data] [--switch-port] [--dry-run]
+#                       [--offsite REPO | --no-offsite] [--owner LOGIN | --no-owner]
+#                       [--switch-data] [--switch-port] [--dry-run]
 #   ./install-server.sh --uninstall [--dry-run]
 #
 # Runs from a checkout of this repo, as the user whose Hub it is (never root), and may be run again: it only does
@@ -21,7 +22,10 @@
 #   tailscale serve --https=PORT                          the tailnet's HTTPS to that socket
 #   ~/.config/systemd/user/nightdrive-hub-nightly.{service,timer}   each night: prune (90 days), a copy to BACKUP,
 #                                                         doctor (a failed run shows in systemctl --user --failed)
-# --uninstall removes all but DATA and BACKUP, which it leaves for the user to keep or delete.
+#   with --offsite REPO (needs restic): ~/.config/systemd/user/nightdrive-hub-offsite.service, started after each
+#                                                         nightly run: BACKUP to restic's REPO (hub/offsite.py), its
+#                                                         password in ~/.config/nightdrive-hub/offsite-password
+# --uninstall removes all but DATA, BACKUP, REPO and its password, which it leaves for the user to keep or delete.
 set -euo pipefail
 
 PORT=8470                                   # the Hub's usual port; 443 is often a web server's already
@@ -32,6 +36,11 @@ UNIT_NAME=nightdrive-hub.service
 UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT="$UNITS/$UNIT_NAME"
 NIGHTLY=nightdrive-hub-nightly
+OFFSITE_UNIT=nightdrive-hub-offsite
+OFFSITE=""                                  # restic's repository for the copy off this machine; none by default
+OFFSITE_PASSWORD="${XDG_CONFIG_HOME:-$HOME/.config}/nightdrive-hub/offsite-password"
+OFFSITE_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/nightdrive-hub"      # offsite.py's state_file() is in it
+OFFSITE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/nightdrive-hub"
 RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 SOCK="$RUNTIME/nightdrive-hub/hub.sock"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,15 +49,17 @@ DRY=0
 UNINSTALL=0
 SWITCH_DATA=0
 SWITCH_PORT=0
-GIVEN=" "                                   # the options given, as " port data backup owner "
+GIVEN=" "                                   # the options given, as " port data backup offsite owner "
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --port) PORT="$2"; GIVEN="$GIVEN port "; shift ;;
         --data) DATA="$2"; GIVEN="$GIVEN data "; shift ;;
         --backup) BACKUP="$2"; GIVEN="$GIVEN backup "; shift ;;
+        --offsite) OFFSITE="$2"; GIVEN="$GIVEN offsite "; shift ;;
+        --no-offsite) OFFSITE=""; GIVEN="$GIVEN offsite " ;;
         --owner) OWNER="$2"; GIVEN="$GIVEN owner "; shift ;;
         --no-owner) OWNER=""; GIVEN="$GIVEN owner " ;;
         --switch-data) SWITCH_DATA=1 ;;
@@ -78,10 +89,13 @@ case "$BACKUP" in /*) ;; *) BACKUP="$PWD/$BACKUP" ;; esac
 # As the units have them, so a folder given again with a trailing slash isn't another folder
 while [ "${DATA%/}" != "$DATA" ] && [ "$DATA" != / ]; do DATA="${DATA%/}"; done
 while [ "${BACKUP%/}" != "$BACKUP" ] && [ "$BACKUP" != / ]; do BACKUP="${BACKUP%/}"; done
+# restic's own forms (sftp:HOST:/folder, s3:...) as they are; a folder on another disk from its root, as the service
+# starts elsewhere
+case "$OFFSITE" in ""|/*|*:*) ;; *) OFFSITE="$PWD/$OFFSITE" ;; esac
 # They go in systemd units, which expand % and $ and split at quotes, backslashes and lines
-case "$DATA$BACKUP$OWNER" in
+case "$DATA$BACKUP$OWNER$OFFSITE" in
     *[[:cntrl:]%\"\\\$]*)
-        die "--data, --backup and --owner can't hold %, \$, \", \\ or a control character: they go in systemd units." ;;
+        die "--data, --backup, --offsite and --owner can't hold %, \$, \", \\ or a control character: they go in systemd units." ;;
 esac
 [ "$DRY" = 0 ] || note "(dry run: nothing is changed)"
 
@@ -114,6 +128,7 @@ HAD_DATA="$(unit_arg "$UNIT" '.* serve --data "\([^"]*\)".*')"
 HAD_OWNER="$(unit_arg "$UNIT" '.* serve .* --owner "\([^"]*\)".*')"
 [ -n "$HAD_DATA" ] || HAD_DATA="$(unit_arg "$UNITS/$NIGHTLY.service" '.* prune --data "\([^"]*\)".*')"
 HAD_BACKUP="$(unit_arg "$UNITS/$NIGHTLY.service" '.* backup --data "[^"]*" "\([^"]*\)".*')"
+HAD_OFFSITE="$(unit_arg "$UNITS/$OFFSITE_UNIT.service" '.* --repo "\([^"]*\)".*')"
 HAD_PORTS="$(served_ports)"
 # A Hub served on more than one port (an old one never turned off) keeps the one --port names, or the lowest
 case " $HAD_PORTS " in
@@ -124,6 +139,7 @@ esac
 given port || PORT="${HAD_PORT:-$PORT}"
 given data || DATA="${HAD_DATA:-$DATA}"
 given backup || BACKUP="${HAD_BACKUP:-$BACKUP}"
+given offsite || OFFSITE="$HAD_OFFSITE"
 given owner || OWNER="${HAD_OWNER:-$OWNER}"
 
 # The serve config on PORT: "none", "ours" or what it serves now
@@ -158,6 +174,8 @@ if [ "$UNINSTALL" = 1 ]; then
         run systemctl --user disable --now "$NIGHTLY.timer" || true
         run rm -f "$UNITS/$NIGHTLY.timer" "$UNITS/$NIGHTLY.service"
     fi
+    if [ -f "$UNITS/$OFFSITE_UNIT.service" ]; then run rm -f "$UNITS/$OFFSITE_UNIT.service"; fi
+    run rm -rf "$OFFSITE_CACHE" "$OFFSITE_STATE/offsite.json"
     run systemctl --user daemon-reload
     say "Removing the server's code"
     if [ -d "$APP" ]; then run rm -rf "$APP"; else note "no code in $APP"; fi
@@ -174,6 +192,7 @@ if [ "$UNINSTALL" = 1 ]; then
     note "$DATA holds the synced files and their history. Every device has its own copy, so"
     note "deleting this loses nothing the devices don't have: rm -rf '$DATA'"
     [ ! -d "$BACKUP" ] || note "$BACKUP is the nightly copy of it: rm -rf '$BACKUP'"
+    [ -z "$HAD_OFFSITE" ] || note "$HAD_OFFSITE has its copies off this machine; their password: $OFFSITE_PASSWORD"
     exit 0
 fi
 
@@ -209,6 +228,11 @@ if [ -n "$HAD_BACKUP" ] && [ "$BACKUP" != "$HAD_BACKUP" ]; then
     note "nightly copy: $HAD_BACKUP -> $BACKUP ($HAD_BACKUP is left as it is)"
 elif [ -n "$HAD_DATA" ]; then
     note "nightly copy: $BACKUP"
+fi
+if [ "$OFFSITE" != "$HAD_OFFSITE" ]; then
+    note "copy off this machine: ${HAD_OFFSITE:-none} -> ${OFFSITE:-none}"
+elif [ -n "$OFFSITE" ]; then
+    note "copy off this machine: $OFFSITE"
 fi
 if [ -n "$HAD_DATA" ] && [ "$OWNER" != "$HAD_OWNER" ]; then
     nobody="the machine's Tailscale user"
@@ -258,6 +282,24 @@ if [ "$state" = none ] && ss -ltnH "sport = :$PORT" 2>/dev/null | grep -q .; the
 fi
 note "$TS_NAME, HTTPS port $PORT: $([ "$state" = ours ] && echo "the Hub's already" || echo "free")"
 
+# Last of the checks, as it makes the repository. Only when asked for: an update goes on while the repository is out of
+# reach, and one that fails to open here changes nothing of the Hub.
+if [ -n "$OFFSITE" ] && given offsite; then
+    say "The repository for the copy off this machine, $OFFSITE"
+    command -v restic >/dev/null 2>&1 || die "restic isn't installed: sudo dnf install restic (on RHEL, Rocky or Alma
+   from EPEL: sudo dnf install epel-release first; on Debian or Ubuntu: sudo apt install restic). Then run this again."
+    if [ "$DRY" = 1 ]; then
+        note "would open it, or make it with a new password in $OFFSITE_PASSWORD"
+    else
+        out="$(cd "$SRC" && "$PY" -m hub offsite setup --repo "$OFFSITE" --password-file "$OFFSITE_PASSWORD" 2>&1)" ||
+            die "$out
+   For a server over SSH: its host in ~/.ssh/config with a key that has no passphrase, and log in once by hand
+   (sftp HOST), which asks whether to trust it. A repository made before needs its password in
+   $OFFSITE_PASSWORD (chmod 600)."
+        while IFS= read -r line; do note "$line"; done <<<"$out"
+    fi
+fi
+
 say "The data folder, $DATA, for this user alone (700)"
 if [ -d "$DATA" ]; then
     note "it is there"
@@ -297,6 +339,9 @@ RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM"
+# All the off-site service gets: any of the below puts it in a user namespace, where root's files show as nobody's, and
+# ssh then refuses its own /etc/ssh/ssh_config.d ("Bad owner or permissions")
+OFFSITE_SANDBOX="$SANDBOX"
 # These need a mount namespace, which a user service gets inside a user namespace mapping only this user: root
 # (tailscaled) then shows as nobody on the socket, which the Hub allows for (access.py › tailscaled_uid). PrivateUsers
 # is said, not left implied: systemd 252 (EL9) starts a user service with ProtectSystem alone and quietly leaves it
@@ -369,6 +414,23 @@ fi
 say "Each night: prune versions replaced over 90 days ago, copy to $BACKUP, check (doctor)"
 # Made here, empty: the sandbox can only let the copy write into a folder that is there
 [ -d "$BACKUP" ] || run mkdir -p -m 700 "$BACKUP"
+# What takes the copy off this machine is a service of its own, as this one has no network. ExecStopPost, so that it goes
+# after a run whose doctor found a problem too (its copy was made), and on a systemd before 249, without OnSuccess=.
+start_offsite=""
+[ -z "$OFFSITE" ] || start_offsite="
+ExecStopPost=$(command -v systemctl) --user --no-block start $OFFSITE_UNIT.service"
+want_offsite="[Unit]
+Description=Nightdrive Hub: the nightly copy to a place off this machine
+
+[Service]
+Type=oneshot
+WorkingDirectory=$APP
+ExecStart=$PY -m hub offsite run \"$BACKUP\" --repo \"$OFFSITE\" --password-file \"$OFFSITE_PASSWORD\" --cache \"$OFFSITE_CACHE\"
+UMask=0077
+Nice=10
+TimeoutStartSec=12h
+$OFFSITE_SANDBOX
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"
 # Prune first, so the copy matches the Hub; doctor last, so a problem fails the run where systemctl shows it
 want_nightly_service="[Unit]
 Description=Nightdrive Hub: prune, copy and check the data
@@ -378,7 +440,7 @@ Type=oneshot
 WorkingDirectory=$APP
 ExecStart=$PY -m hub prune --data \"$DATA\"
 ExecStart=$PY -m hub backup --data \"$DATA\" \"$BACKUP\"
-ExecStart=$PY -m hub doctor --data \"$DATA\"
+ExecStart=$PY -m hub doctor --data \"$DATA\"$start_offsite
 UMask=0077
 Nice=10
 ReadWritePaths=\"$DATA\" \"$BACKUP\"
@@ -404,6 +466,27 @@ else
     printf '%s\n' "$want_nightly_timer" >"$UNITS/$NIGHTLY.timer"
     note "wrote $UNITS/$NIGHTLY.service and .timer"
     run systemctl --user daemon-reload
+fi
+if [ -z "$OFFSITE" ]; then
+    if [ -f "$UNITS/$OFFSITE_UNIT.service" ]; then
+        run rm -f "$UNITS/$OFFSITE_UNIT.service"
+        # Without its state the Hub no longer tells the devices of it
+        run rm -rf "$OFFSITE_CACHE" "$OFFSITE_STATE/offsite.json"
+        run systemctl --user daemon-reload
+        note "no copy off this machine any more; $HAD_OFFSITE and its password ($OFFSITE_PASSWORD) are left as they are"
+    fi
+else
+    [ -d "$OFFSITE_STATE" ] || run mkdir -p -m 700 "$OFFSITE_STATE"
+    [ -d "$OFFSITE_CACHE" ] || run mkdir -p -m 700 "$OFFSITE_CACHE"
+    if [ -f "$UNITS/$OFFSITE_UNIT.service" ] && [ "$(cat "$UNITS/$OFFSITE_UNIT.service")" = "$want_offsite" ]; then
+        note "then to $OFFSITE: up to date"
+    elif [ "$DRY" = 1 ]; then
+        note "would write $UNITS/$OFFSITE_UNIT.service"
+    else
+        printf '%s\n' "$want_offsite" >"$UNITS/$OFFSITE_UNIT.service"
+        note "wrote $UNITS/$OFFSITE_UNIT.service: after each nightly run, the copy to $OFFSITE"
+        run systemctl --user daemon-reload
+    fi
 fi
 run systemctl --user enable --now "$NIGHTLY.timer"
 note "the last run: systemctl --user status $NIGHTLY; now: systemctl --user start $NIGHTLY"

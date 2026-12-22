@@ -5,6 +5,7 @@
     python3 -m hub restore COPY --data NEWDIR [--json]      the Hub again from a copy, with a new id
     python3 -m hub doctor --data DIR [--fix] [--json]       is the data whole? (doctor.py)
     python3 -m hub prune --data DIR [--days 90] [--dry-run] [--json]    let go of old versions (prune.py)
+    python3 -m hub offsite setup|run ...                    the copy taken elsewhere with restic (offsite.py)
 
 --port serves 127.0.0.1 only, for development and tests; the real Hub serves a Unix socket behind tailscale serve
 (access.py). Port 0 takes a free port, and the line printed on start says which, for tests and scripts to read.
@@ -15,7 +16,7 @@ import os
 import signal
 import sys
 
-from . import access, backup, doctor, http, prune, store
+from . import access, backup, doctor, http, offsite, prune, store
 
 
 def parse(argv):
@@ -42,7 +43,16 @@ def parse(argv):
     pr.add_argument("--data", required=True)
     pr.add_argument("--days", type=int, default=prune.DAYS)
     pr.add_argument("--dry-run", action="store_true", help="only say how much would go")
-    for x in (b, r, d, pr):
+    o = sub.add_parser("offsite", help="take a copy elsewhere with restic (install-server.sh --offsite)")
+    osub = o.add_subparsers(dest="action", required=True)
+    oset = osub.add_parser("setup", help="open the repository, or make it")
+    orun = osub.add_parser("run", help="a snapshot of the copy")
+    orun.add_argument("copy", help="the folder `hub backup` keeps")
+    for x in (oset, orun):
+        x.add_argument("--repo", required=True, help="restic's repository (sftp:HOST:/folder, s3:..., a folder)")
+        x.add_argument("--password-file", required=True, help="made by setup when missing")
+        x.add_argument("--cache", help="restic's cache folder")
+    for x in (b, r, d, pr, oset, orun):
         x.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
     if args.command is None:
@@ -140,6 +150,24 @@ def run_prune(a):
     return r, 0
 
 
+def run_offsite(a):
+    if a.action == "run":
+        r = offsite.run(a.copy, a.repo, a.password_file, a.cache)
+        if not a.json:
+            print("Snapshot %s of %s in %s: %s files, %s new." % ((r["snapshot"] or "?")[:8], a.copy, a.repo,
+                                                                 r["files"], _size(r["added"] or 0)))
+        return r, 0
+    r = offsite.setup(a.repo, a.password_file, a.cache)
+    if not a.json:
+        print("%s %s." % ("Made the repository" if r["created"] else "Opened the repository", a.repo))
+        # Its place, not the password itself: an install's output ends up in logs
+        if r["password_made"]:
+            print("Its new password is in %s. SAVE IT in your password manager now:\n"
+                  "without it nothing in the backup can be read, and this machine may be the one you lose." %
+                  a.password_file)
+    return r, 0
+
+
 def main(argv=None):
     args = parse(sys.argv[1:] if argv is None else argv)
     if args.command == "serve":
@@ -149,7 +177,8 @@ def main(argv=None):
             print("hub serve: %s" % e, file=sys.stderr)
             return 1
     os.umask(0o077)     # copies and restored Hubs hold every version of every file: the user's alone
-    fn = {"backup": run_backup, "restore": run_restore, "doctor": run_doctor, "prune": run_prune}[args.command]
+    fn = {"backup": run_backup, "restore": run_restore, "doctor": run_doctor, "prune": run_prune,
+          "offsite": run_offsite}[args.command]
     try:
         result, code = fn(args)
     except (OSError, ValueError, RuntimeError, store.Busy) as e:

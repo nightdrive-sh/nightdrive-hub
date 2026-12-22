@@ -24,11 +24,12 @@ It makes `~/nightdrive-hub` (700), a systemd user service on a Unix socket, a ni
 sudo once, and it prints them when they're missing: `loginctl enable-linger` (the Hub runs while you're logged out) and
 `tailscale serve` (Tailscale lets only root serve a Unix socket). It stops rather than take a port something else uses.
 Run again (to update the code), it keeps the installed Hub's data folder, nightly copy, owner and port for each option
-not given and says what a given one changes; moving the Hub to another data folder needs `--switch-data`, as the
+not given and says what a given one changes (`--no-offsite` ends the copy off the machine); moving the Hub to another data folder needs `--switch-data`, as the
 devices see a different Hub there, and another port `--switch-port`. Its checks come before it changes anything.
 
 Both services run sandboxed (`systemd-analyze --user security nightdrive-hub`): they may write only the data folder,
-the socket's folder and the nightly copy, have no network but Unix sockets, and a system call filter. The file system
+the socket's folder and the nightly copy, have no network but Unix sockets, and a system call filter (the one for `--offsite` has the
+network, and only the call filter: ssh doesn't work in a user namespace). The file system
 part needs unprivileged user namespaces, and an older systemd (252, EL9) can't give a user service all of it: the
 installer tries each option and says which it leaves out.
 
@@ -82,8 +83,36 @@ content sends it again and mends it; a device with an edit or deletion on an old
 A copy without it restores the rest and lists what is missing.
 
 `install-server.sh` sets up `nightdrive-hub-nightly.timer` (03:30): prune, backup to `~/nightdrive-hub-backup`
-(`--backup DIR`), doctor. A run that finds a problem fails, so `systemctl --user --failed` shows it. The copy is on the
-same machine: to keep one elsewhere, back that folder up with your own tool.
+(`--backup DIR`), doctor. A run that finds a problem fails, so `systemctl --user --failed` shows it. 
+
+### Off the machine
+
+That copy is on the same machine. `--offsite REPO` has [restic](https://restic.net) take it elsewhere after each
+nightly run, encrypted: to a server over SSH, an S3 bucket or another disk. On a machine with Nightdrive,
+`nightdrive backup` does the same for the whole computer.
+
+```sh
+sudo dnf install restic                                  # EL: from EPEL (sudo dnf install epel-release first)
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/hub-backup         # a key without a passphrase: nobody is there at night
+nano ~/.ssh/config                                       # Host backup-box: HostName, User, Port, IdentityFile, IdentitiesOnly yes
+ssh-copy-id -i ~/.ssh/hub-backup.pub backup-box          # with -s for a Hetzner Storage Box
+./install-server.sh --offsite sftp:backup-box:/home/hub
+systemctl --user start nightdrive-hub-nightly            # the first one now
+systemctl --user status nightdrive-hub-offsite
+```
+
+It makes the repository and its password, in `~/.config/nightdrive-hub/offsite-password` (600): **save that in your
+password manager**, as nothing in the backup can be read without it. For a repository made before, write its password
+there first. It keeps 7 daily, 8 weekly, 24 monthly and 10 yearly snapshots, prunes weekly and reads 5 % of the data
+back monthly. A run that fails shows in `systemctl --user --failed`, and `GET /v1/info` says when the last one went, so
+the computers can warn. S3 keys go in `~/.aws/credentials`.
+
+Back from it, on any machine with restic and the password (and this repo, for the last line):
+
+```sh
+restic -r sftp:backup-box:/home/hub restore latest --tag nightdrive-hub --target ~/restored
+python3 -m hub restore ~/restored/home/YOU/nightdrive-hub-backup --data ~/nightdrive-hub-new
+```
 
 ## Try it with curl
 

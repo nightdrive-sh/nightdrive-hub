@@ -45,6 +45,10 @@ A path in a URL is percent-encoded segment by segment, as URLs are (`My%20note.m
 `uploads` says the Hub takes big files in pieces (Big files), `chunk` being the most it takes in one piece. A Hub
 without it takes only whole writes of at most 64 MiB: a client keeps a bigger file until the Hub is updated.
 
+A Hub whose nightly copy goes off its machine (`install-server.sh --offsite`) also has `offsite`: `{"last_ok": …,
+"last_try": …, "failed": false}`, the times of the last copy that went and the last try (`2026-12-23T04:02:11+0200`, or
+null before the first), and whether that try failed. A client may warn when it is late. The reason stays on the Hub.
+
 `server` is this Hub's id, made when its data folder is first used, and made anew when the Hub is restored from a
 backup. A client that finds a different one is talking to a new Hub (the old one was lost, replaced or restored): it
 starts over, sending all it has and deleting nothing. So does a client whose Hub has the same id but a newest version

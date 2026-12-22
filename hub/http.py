@@ -18,7 +18,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import limits, names, store as store_mod, uploads as uploads_mod
+from . import limits, names, offsite, store as store_mod, uploads as uploads_mod
 
 MAX_BODY = 64 * 1024 * 1024     # protocol.md › Write; a bigger file goes in pieces (Big files)
 DEFAULT_LIMIT = 1000
@@ -207,8 +207,12 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(url.query)
         if url.path == "/v1/info":
             self._only(method, "GET")
-            return self._json(200, {"name": "Nightdrive Hub", "protocol": 1, "server": self.store.server_id,
-                                    "uploads": {"chunk": uploads_mod.CHUNK}})
+            info = {"name": "Nightdrive Hub", "protocol": 1, "server": self.store.server_id,
+                    "uploads": {"chunk": uploads_mod.CHUNK}}
+            away = offsite.public()
+            if away:
+                info["offsite"] = away
+            return self._json(200, info)
         if url.path == "/v1/collections":
             self._only(method, "GET")
             return self._json(200, {"collections": self.store.collections()})
