@@ -3,7 +3,9 @@ state (which Info shows) says when it didn't."""
 import json
 import os
 import shutil
+import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -16,8 +18,7 @@ class Offsite(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="hub-offsite-")
         self.addCleanup(shutil.rmtree, self.dir)
-        env = mock.patch.dict(os.environ, HOME=self.dir, XDG_STATE_HOME=self.path("state"),
-                              XDG_CACHE_HOME=self.path("cache"))
+        env = mock.patch.dict(os.environ, HOME=self.dir, XDG_CACHE_HOME=self.path("cache"))
         env.start()
         self.addCleanup(env.stop)
         self.hub = helpers.TempHub()
@@ -36,18 +37,23 @@ class Offsite(unittest.TestCase):
         return offsite.run(self.copy, self.repo, self.password)
 
     def test_goes_and_comes_back(self):
-        self.assertIsNone(self.info())
+        self.assertIsNone(self.info())      # not set up
         r = offsite.setup(self.repo, self.password)
         self.assertTrue(r["created"] and r["password_made"])
         self.assertEqual(os.stat(self.password).st_mode & 0o777, 0o600)
+        info = self.info()
+        self.assertTrue(info["since"])
+        self.assertEqual((info["last_ok"], info["failed"]), (None, False))
         again = offsite.setup(self.repo, self.password)
         self.assertFalse(again["created"] or again["password_made"])
-        backup.backup(self.hub.data, self.copy)
+        taken = backup.backup(self.hub.data, self.copy)["at"]
         first = self.run_it()
+        self.assertEqual(first["last_ok"], taken)
         self.assertIsNone(first["error"])
-        self.assertEqual(first["last_prune"], first["last_ok"])
-        self.assertEqual(first["last_check"], first["last_ok"])
-        self.assertEqual(self.info(), {"last_ok": first["last_ok"], "last_try": first["last_try"], "failed": False})
+        self.assertEqual(first["last_prune"], first["last_try"])
+        self.assertEqual(first["last_check"], first["last_try"])
+        self.assertEqual(self.info(), {"since": info["since"], "last_ok": taken, "last_try": first["last_try"],
+                                       "failed": False})
         restic = offsite.Restic(self.repo, self.password)
         restic.run("restore", "latest", "--tag", offsite.TAG, "--target", self.path("back"))
         made = backup.restore(self.path("back") + self.copy, self.path("new"))
@@ -69,6 +75,47 @@ class Offsite(unittest.TestCase):
         os.rename(self.repo + ".away", self.repo)
         self.run_it()
         self.assertFalse(self.info()["failed"])
+
+    def test_an_old_copy_sent_again_is_no_new_one(self):
+        """The nightly run starts this after a night it made no copy too."""
+        offsite.setup(self.repo, self.password)
+        backup.backup(self.hub.data, self.copy)
+        with open(os.path.join(self.copy, backup.INFO), "r+") as f:
+            info = dict(json.load(f), at="2026-01-02T03:30:00+0200")
+            f.seek(0), f.truncate(), json.dump(info, f)
+        with self.assertRaisesRegex(RuntimeError, "no longer makes it"):
+            self.run_it()
+        self.assertEqual((self.info()["last_ok"], self.info()["failed"]), (info["at"], True))
+
+    def test_a_check_cut_off_doesnt_stop_the_next_run(self):
+        offsite.setup(self.repo, self.password)
+        backup.backup(self.hub.data, self.copy)
+        # A lock of a restic that is gone, as SIGKILL leaves it: one stopped while it holds its own, then killed
+        r = offsite.Restic(self.repo, self.password)
+        p = subprocess.Popen([r.binary, *r.args, "check", "--read-data"], env=r.env, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        locks = os.path.join(self.repo, "locks")
+        while p.poll() is None and not os.listdir(locks):
+            time.sleep(0.002)
+        p.kill()
+        p.wait()
+        self.assertTrue(os.listdir(locks))
+        self.assertIsNone(self.run_it()["error"])
+
+    def test_stopped_says_so(self):
+        offsite.setup(self.repo, self.password)
+        backup.backup(self.hub.data, self.copy)
+        with mock.patch.object(offsite.Restic, "run", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_it()
+        self.assertTrue(self.info()["failed"])
+
+    def test_another_repository_starts_over(self):
+        offsite.setup(self.repo, self.password)
+        backup.backup(self.hub.data, self.copy)
+        self.run_it()
+        offsite.setup(self.path("repo2"), self.password)
+        self.assertIsNone(self.info()["last_ok"])
 
     def test_no_copy_yet_is_a_failure(self):
         offsite.setup(self.repo, self.password)

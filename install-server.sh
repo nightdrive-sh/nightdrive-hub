@@ -39,7 +39,7 @@ NIGHTLY=nightdrive-hub-nightly
 OFFSITE_UNIT=nightdrive-hub-offsite
 OFFSITE=""                                  # restic's repository for the copy off this machine; none by default
 OFFSITE_PASSWORD="${XDG_CONFIG_HOME:-$HOME/.config}/nightdrive-hub/offsite-password"
-OFFSITE_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/nightdrive-hub"      # offsite.py's state_file() is in it
+OFFSITE_STATE="$HOME/.local/state/nightdrive-hub"      # offsite.py's state_file() is in it
 OFFSITE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/nightdrive-hub"
 RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 SOCK="$RUNTIME/nightdrive-hub/hub.sock"
@@ -174,7 +174,10 @@ if [ "$UNINSTALL" = 1 ]; then
         run systemctl --user disable --now "$NIGHTLY.timer" || true
         run rm -f "$UNITS/$NIGHTLY.timer" "$UNITS/$NIGHTLY.service"
     fi
-    if [ -f "$UNITS/$OFFSITE_UNIT.service" ]; then run rm -f "$UNITS/$OFFSITE_UNIT.service"; fi
+    if [ -f "$UNITS/$OFFSITE_UNIT.service" ]; then
+        run systemctl --user stop "$OFFSITE_UNIT.service" || true       # one that runs would write its state again
+        run rm -f "$UNITS/$OFFSITE_UNIT.service"
+    fi
     run rm -rf "$OFFSITE_CACHE" "$OFFSITE_STATE/offsite.json"
     run systemctl --user daemon-reload
     say "Removing the server's code"
@@ -416,7 +419,11 @@ say "Each night: prune versions replaced over 90 days ago, copy to $BACKUP, chec
 [ -d "$BACKUP" ] || run mkdir -p -m 700 "$BACKUP"
 # What takes the copy off this machine is a service of its own, as this one has no network. ExecStopPost, so that it goes
 # after a run whose doctor found a problem too (its copy was made), and on a systemd before 249, without OnSuccess=.
+# After=: a nightly run started while a long copy still goes waits for it, rather than change what restic reads.
 start_offsite=""
+after_offsite=""
+[ -z "$OFFSITE" ] || after_offsite="
+After=$OFFSITE_UNIT.service"
 [ -z "$OFFSITE" ] || start_offsite="
 ExecStopPost=$(command -v systemctl) --user --no-block start $OFFSITE_UNIT.service"
 want_offsite="[Unit]
@@ -433,7 +440,7 @@ $OFFSITE_SANDBOX
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"
 # Prune first, so the copy matches the Hub; doctor last, so a problem fails the run where systemctl shows it
 want_nightly_service="[Unit]
-Description=Nightdrive Hub: prune, copy and check the data
+Description=Nightdrive Hub: prune, copy and check the data$after_offsite
 
 [Service]
 Type=oneshot
@@ -469,11 +476,14 @@ else
 fi
 if [ -z "$OFFSITE" ]; then
     if [ -f "$UNITS/$OFFSITE_UNIT.service" ]; then
+        run systemctl --user stop "$OFFSITE_UNIT.service" || true       # one that runs would write its state again
         run rm -f "$UNITS/$OFFSITE_UNIT.service"
-        # Without its state the Hub no longer tells the devices of it
-        run rm -rf "$OFFSITE_CACHE" "$OFFSITE_STATE/offsite.json"
         run systemctl --user daemon-reload
         note "no copy off this machine any more; $HAD_OFFSITE and its password ($OFFSITE_PASSWORD) are left as they are"
+    fi
+    # Without its state the Hub no longer tells the devices of it
+    if [ -e "$OFFSITE_STATE/offsite.json" ] || [ -d "$OFFSITE_CACHE" ]; then
+        run rm -rf "$OFFSITE_CACHE" "$OFFSITE_STATE/offsite.json"
     fi
 else
     [ -d "$OFFSITE_STATE" ] || run mkdir -p -m 700 "$OFFSITE_STATE"

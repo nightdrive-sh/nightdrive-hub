@@ -254,11 +254,24 @@ class Install(unittest.TestCase):
         out = self.install()
         self.assertEqual(self.snapshot(), before, out)
         self.assertFalse([line for line in self.log()[log:] if line.startswith("restic")])
+        self.assertIn("After=nightdrive-hub-offsite", self.unit("nightdrive-hub-nightly.service"))
+        state = self.path(".local/state/nightdrive-hub/offsite.json")
+        self.assertTrue(os.path.exists(state))
         out = self.install("--no-offsite")
         self.assertIn("%s -> none" % repo, out)
+        self.assertIn("systemctl --user stop nightdrive-hub-offsite.service", self.log())
+        self.assertFalse(os.path.exists(state))
         self.assertNotIn("nightdrive-hub-offsite.service", self.snapshot()[0])
         self.assertNotIn("offsite", self.unit("nightdrive-hub-nightly.service"))
         self.assertTrue(os.path.exists(password))
+
+    def test_offsite_password_is_said_after_a_failed_init(self):
+        """init failed once and left its password file: the run that makes the repository still says to save it."""
+        password = self.path(".config/nightdrive-hub/offsite-password")
+        os.makedirs(os.path.dirname(password))
+        with open(password, "w") as f:
+            f.write("left by the first try\n")
+        self.assertIn("SAVE IT", self.install("--offsite", "sftp:backup-box:/home/hub"))
 
     def test_offsite_out_of_reach_changes_nothing(self):
         self.install()

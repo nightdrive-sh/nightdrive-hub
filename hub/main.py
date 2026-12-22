@@ -152,7 +152,11 @@ def run_prune(a):
 
 def run_offsite(a):
     if a.action == "run":
-        r = offsite.run(a.copy, a.repo, a.password_file, a.cache)
+        signal.signal(signal.SIGTERM, _stop)        # so that a run systemd ends says so in its state
+        try:
+            r = offsite.run(a.copy, a.repo, a.password_file, a.cache)
+        except KeyboardInterrupt:
+            raise RuntimeError("stopped before it had finished")
         if not a.json:
             print("Snapshot %s of %s in %s: %s files, %s new." % ((r["snapshot"] or "?")[:8], a.copy, a.repo,
                                                                  r["files"], _size(r["added"] or 0)))
@@ -161,8 +165,8 @@ def run_offsite(a):
     if not a.json:
         print("%s %s." % ("Made the repository" if r["created"] else "Opened the repository", a.repo))
         # Its place, not the password itself: an install's output ends up in logs
-        if r["password_made"]:
-            print("Its new password is in %s. SAVE IT in your password manager now:\n"
+        if r["created"]:
+            print("Its password is in %s. SAVE IT in your password manager now:\n"
                   "without it nothing in the backup can be read, and this machine may be the one you lose." %
                   a.password_file)
     return r, 0

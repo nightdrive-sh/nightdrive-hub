@@ -11,6 +11,7 @@ a week and a check that reads 5 % of the data back once a month.
 How the last run went is in state_file(): GET /v1/info gives its times (never the error's text, which can name files),
 so each computer that syncs can say that the copy no longer goes anywhere, on a machine nobody looks at.
 """
+import datetime
 import json
 import os
 import re
@@ -21,6 +22,8 @@ import subprocess
 import tempfile
 import time
 
+from . import backup
+
 TAG = "nightdrive-hub"      # only snapshots with it are ever let go of: the repository may hold others
 KEEP = ("--keep-daily", "7", "--keep-weekly", "8", "--keep-monthly", "24", "--keep-yearly", "10")
 PRUNE_EVERY = 7 * 86400
@@ -29,14 +32,15 @@ CHECK_SUBSET = "5%"
 OPEN_TIMEOUT = 60           # seconds for the repository to open: restic tries a wrong address or key for minutes
 NO_REPOSITORY = 10          # restic's exit code since 0.17; an older one exits 1 and says NO_CONFIG
 NO_CONFIG = "Is there a repository at the following location?"
+STALE = 36 * 3600           # a copy older than this isn't last night's: the nightly run no longer makes one
 STAMP = "%Y-%m-%dT%H:%M:%S%z"
 # What ssh says, as restic passes it on: restic's own last line knows only that the connection closed
 SSH_SAID = re.compile(r"^subprocess ssh: (?!\*\*|Warning:)(.+?)\s*$", re.M)
 
 
 def state_file():
-    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
-    return os.path.join(base, "nightdrive-hub", "offsite.json")
+    # Not by XDG_STATE_HOME: set in a shell's profile alone, the installer and the services would each have their own
+    return os.path.join(os.path.expanduser("~"), ".local", "state", "nightdrive-hub", "offsite.json")
 
 
 def read_state():
@@ -63,11 +67,41 @@ def write_state(state):
 
 
 def public():
-    """What Info says of it: {"last_ok", "last_try", "failed"}, None when it isn't set up."""
+    """What Info says of it: {"since", "last_ok", "last_try", "failed"}, None when it isn't set up."""
     state = read_state()
     if state is None:
         return None
-    return {"last_ok": state.get("last_ok"), "last_try": state.get("last_try"), "failed": bool(state.get("error"))}
+    return {"since": state.get("since"), "last_ok": state.get("last_ok"), "last_try": state.get("last_try"), "failed": bool(state.get("error"))}
+
+
+def _now():
+    return time.strftime(STAMP)
+
+
+def _state_of(repo):
+    """The state of the copies in `repo`: a new one when there is none or it was another repository's."""
+    state = read_state()
+    return state if state and state.get("repository") == repo else {"repository": repo, "since": _now()}
+
+
+def _age(stamp, now):
+    """Seconds since a time in the state or in a copy's backup.json, None when it isn't one."""
+    try:
+        return now - datetime.datetime.strptime(stamp, STAMP).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _taken(copy):
+    """When `hub backup` last brought the copy up to date."""
+    try:
+        with open(os.path.join(copy, backup.INFO)) as f:
+            at = json.load(f).get("at")
+    except (OSError, ValueError, AttributeError):
+        at = None
+    if not os.path.isfile(os.path.join(copy, "hub.db")) or _age(at, 0) is None:
+        raise FileNotFoundError("No Hub's copy in %s yet (the nightly run makes it)" % copy)
+    return at
 
 
 def _said(stderr):
@@ -147,37 +181,39 @@ def setup(repo, password_file, cache=None):
         raise
     if new:
         restic.run("init")
+    # From here on the devices know of it: a copy that never goes is late too
+    write_state(_state_of(repo))
     return {"repository": repo, "created": new, "password_file": password_file, "password_made": made}
 
 
 def _due(stamp, every, now):
-    try:
-        return now - time.mktime(time.strptime(stamp[:19], STAMP[:-2])) >= every
-    except (TypeError, ValueError):
-        return True
+    age = _age(stamp, now)
+    return age is None or age >= every
 
 
 def run(copy, repo, password_file, cache=None):
     """One snapshot of `copy`, and the prune and check when they are due. The state says how it went, whatever
-    happened. A prune or check that fails is an error, but the snapshot made before it counts (last_ok)."""
-    state = read_state() or {}
-    now = time.time()
-    stamp = time.strftime(STAMP, time.localtime(now))
-    state.update(last_try=stamp, error=None)
+    happened. A prune or check that fails is an error, but the snapshot made before it counts. last_ok is when
+    the copy that went was taken, not when it went: the nightly run starts this after a night it made none too, and the
+    old copy sent again would look like a new one."""
+    now, stamp = time.time(), _now()
+    state = _state_of(repo)
+    state["last_try"] = stamp
+    write_state(state)
+    state["error"] = None
     try:
         copy = os.path.abspath(copy)
-        if not os.path.isfile(os.path.join(copy, "hub.db")):
-            raise FileNotFoundError("No Hub's copy in %s yet (the nightly run makes it)" % copy)
+        taken = _taken(copy)
         restic = Restic(repo, password_file, cache)
+        # Only stale locks: one left by a prune or check cut off would fail every run from then on
+        restic.call("unlock")
         # Exit 3 is a snapshot with files left out: not whole, so not ok
         out = restic.run("backup", "--json", "--tag", TAG, copy).stdout
         done = next((m for m in map(_json, reversed(out.splitlines())) if m.get("message_type") == "summary"), {})
-        state.update(last_ok=stamp, snapshot=done.get("snapshot_id"), files=done.get("total_files_processed"),
+        state.update(last_ok=taken, snapshot=done.get("snapshot_id"), files=done.get("total_files_processed"),
                      added=done.get("data_added"))
         prune, check = (_due(state.get(k), n, now) for k, n in (("last_prune", PRUNE_EVERY),
                                                                 ("last_check", CHECK_EVERY)))
-        if prune or check:
-            restic.call("unlock")       # only stale locks: one left by a run cut off would fail these for good
         if prune:
             restic.run("forget", "--host", socket.gethostname(), "--tag", TAG, "--group-by", "host,paths", "--prune",
                        *KEEP)
@@ -185,11 +221,19 @@ def run(copy, repo, password_file, cache=None):
         if check:
             restic.run("check", "--read-data-subset", CHECK_SUBSET)
             state["last_check"] = stamp
+        if _age(taken, now) > STALE:
+            raise RuntimeError("the copy in %s is from %s: the nightly run no longer makes it (systemctl --user status "
+                               "nightdrive-hub-nightly)" % (copy, taken))
+    except KeyboardInterrupt:       # SIGTERM too (main.py): systemd's time limit, a shutdown
+        state["error"] = "stopped before it had finished"
+        raise
     except Exception as e:
         state["error"] = str(e) or type(e).__name__
         raise
     finally:
-        write_state(state)
+        # Not over the state of another repository set up meanwhile
+        if (read_state() or state).get("repository") == repo:
+            write_state(state)
     return state
 
 
