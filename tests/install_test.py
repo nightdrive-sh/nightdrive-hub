@@ -277,14 +277,29 @@ class Install(unittest.TestCase):
         """The service's process, its unit and the installer's words would all show it"""
         self.install()
         before = self.snapshot()
-        for repo in ("rest:https://me:hunter2@box:8000/hub", "rest:http://:hunter2@box/"):
+        for repo in ("rest:https://me:hunter2@box:8000/hub", "rest:http://:hunter2@box/", "rest:https://me:hun/ter2@box:8000/hub",
+                     "rclone::sftp,host=box,user=me,pass=hunter2:hub"):
             code, out = self.run_script("--offsite", repo)
             self.assertEqual(code, 1, out)
             self.assertIn("has a password in it", out)
-            self.assertNotIn("hunter2", out)
+            self.assertNotRegex(out, "hun/?ter2")
             self.assertEqual(self.snapshot(), before)
-        for repo in ("sftp://me@box:2222//srv/hub", "rest:https://box:8000/me@home:x/", "s3:https://s3.example.com/hub"):
+        for repo in ("sftp://me@box:2222//srv/hub", "rest:https://box/me@home/", "s3:https://s3.example.com/hub"):
             self.install("--offsite", repo)
+
+    def test_a_password_an_older_one_took_isnt_said(self):
+        """An --offsite set up before the address was checked: it goes on, and says how to be rid of the password"""
+        self.install("--offsite", "rest:https://box:8000/hub")
+        unit = self.path(".config/systemd/user/nightdrive-hub-offsite.service")
+        with open(unit) as f:
+            old = f.read().replace("//box:", "//me:hunter2@box:")
+        for args in ((), ("--no-offsite",), ("--offsite", "sftp:box:hub"), ("--uninstall",)):
+            with open(unit, "w") as f:
+                f.write(old)
+            out = self.install(*args)
+            self.assertIn("(an address with a password in it)", out)
+            self.assertNotIn("hunter2", out)
+            self.assertEqual("run this again with --offsite" in out, not args)
 
     def test_offsite_out_of_reach_changes_nothing(self):
         self.install()

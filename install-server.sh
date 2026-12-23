@@ -97,12 +97,19 @@ case "$DATA$BACKUP$OWNER$OFFSITE" in
     *[[:cntrl:]%\"\\\$]*)
         die "--data, --backup, --offsite and --owner can't hold %, \$, \", \\ or a control character: they go in systemd units." ;;
 esac
-# In the address the password would be read by every user of this machine: in the unit's process while the copy goes, in
-# what this prints and in the unit. Not said here either
-if printf '%s' "$OFFSITE" | grep -q '://[^/@]*:[^/]*@'; then
-    die "the address given with --offsite has a password in it, which would be left in the service and the process list.
-   Give it without USER:PASSWORD@. For restic's rest server, export RESTIC_REST_USERNAME and RESTIC_REST_PASSWORD
-   before this, and give them to the service too: systemctl --user edit $OFFSITE_UNIT"
+# In the address the password would be read by every user of this machine: in the service's process while the copy goes, in
+# its unit and in what this prints
+has_password() { printf '%s' "$1" | grep -Eq '://[^@]*:[^@]*@|[,:]pass(word)?='; }
+masked() { if has_password "$1"; then printf '(an address with a password in it)'; else printf '%s' "$1"; fi; }
+WITHOUT="Give it without the password. For restic's rest server (rest:https://HOST/...), export RESTIC_REST_USERNAME and
+   RESTIC_REST_PASSWORD before this, and after it give them to the service too, or its nightly copies fail:
+   systemctl --user edit $OFFSITE_UNIT, and there
+     [Service]
+     Environment=RESTIC_REST_USERNAME=...
+     Environment=RESTIC_REST_PASSWORD=..."
+if has_password "$OFFSITE"; then
+    die "the address given with --offsite has a password in it, which every user of this machine could read.
+   $WITHOUT"
 fi
 [ "$DRY" = 0 ] || note "(dry run: nothing is changed)"
 
@@ -202,7 +209,7 @@ if [ "$UNINSTALL" = 1 ]; then
     note "$DATA holds the synced files and their history. Every device has its own copy, so"
     note "deleting this loses nothing the devices don't have: rm -rf '$DATA'"
     [ ! -d "$BACKUP" ] || note "$BACKUP is the nightly copy of it: rm -rf '$BACKUP'"
-    [ -z "$HAD_OFFSITE" ] || note "$HAD_OFFSITE has its copies off this machine; their password: $OFFSITE_PASSWORD"
+    [ -z "$HAD_OFFSITE" ] || note "$(masked "$HAD_OFFSITE") has its copies off this machine; their password: $OFFSITE_PASSWORD"
     exit 0
 fi
 
@@ -240,9 +247,12 @@ elif [ -n "$HAD_DATA" ]; then
     note "nightly copy: $BACKUP"
 fi
 if [ "$OFFSITE" != "$HAD_OFFSITE" ]; then
-    note "copy off this machine: ${HAD_OFFSITE:-none} -> ${OFFSITE:-none}"
+    note "copy off this machine: $(masked "${HAD_OFFSITE:-none}") -> ${OFFSITE:-none}"
 elif [ -n "$OFFSITE" ]; then
-    note "copy off this machine: $OFFSITE"
+    note "copy off this machine: $(masked "$OFFSITE")"
+    if has_password "$OFFSITE"; then
+        note "  every user of this machine can read that password: run this again with --offsite ADDRESS. $WITHOUT"
+    fi
 fi
 if [ -n "$HAD_DATA" ] && [ "$OWNER" != "$HAD_OWNER" ]; then
     nobody="the machine's Tailscale user"
@@ -486,7 +496,7 @@ if [ -z "$OFFSITE" ]; then
         run systemctl --user stop "$OFFSITE_UNIT.service" || true       # one that runs would write its state again
         run rm -f "$UNITS/$OFFSITE_UNIT.service"
         run systemctl --user daemon-reload
-        note "no copy off this machine any more; $HAD_OFFSITE and its password ($OFFSITE_PASSWORD) are left as they are"
+        note "no copy off this machine any more; $(masked "$HAD_OFFSITE") and its password ($OFFSITE_PASSWORD) are left as they are"
     fi
     # Without its state the Hub no longer tells the devices of it
     if [ -e "$OFFSITE_STATE/offsite.json" ] || [ -d "$OFFSITE_CACHE" ]; then
@@ -496,12 +506,12 @@ else
     [ -d "$OFFSITE_STATE" ] || run mkdir -p -m 700 "$OFFSITE_STATE"
     [ -d "$OFFSITE_CACHE" ] || run mkdir -p -m 700 "$OFFSITE_CACHE"
     if [ -f "$UNITS/$OFFSITE_UNIT.service" ] && [ "$(cat "$UNITS/$OFFSITE_UNIT.service")" = "$want_offsite" ]; then
-        note "then to $OFFSITE: up to date"
+        note "then to $(masked "$OFFSITE"): up to date"
     elif [ "$DRY" = 1 ]; then
         note "would write $UNITS/$OFFSITE_UNIT.service"
     else
         printf '%s\n' "$want_offsite" >"$UNITS/$OFFSITE_UNIT.service"
-        note "wrote $UNITS/$OFFSITE_UNIT.service: after each nightly run, the copy to $OFFSITE"
+        note "wrote $UNITS/$OFFSITE_UNIT.service: after each nightly run, the copy to $(masked "$OFFSITE")"
         run systemctl --user daemon-reload
     fi
 fi
