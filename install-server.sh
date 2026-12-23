@@ -361,13 +361,25 @@ def files(top):
 sys.exit(files(sys.argv[1]) != files(sys.argv[2]))
 PY
 }
+# There from before the first change the running Hub or systemd must be told of until they have been: a run that ends in
+# between (ssh drops, Ctrl-C, a systemctl that fails) leaves it, and the next one, which finds the files up to date,
+# still reloads and restarts instead of leaving the old code running (#5821).
+UNFINISHED="$APP/update-unfinished"
+unfinished() { run mkdir -p "$APP"; run touch "$UNFINISHED"; }
+finished() { if [ -e "$UNFINISHED" ]; then run rm -f "$UNFINISHED"; fi; }
 CHANGED=0
+RESUMED=0
+if [ -e "$UNFINISHED" ]; then
+    CHANGED=1
+    RESUMED=1
+    note "an earlier run ended before it was done: this one restarts the Hub"
+fi
 if [ -d "$APP/hub" ] && same_code "$SRC/hub" "$APP/hub"; then
     note "up to date"
 else
     CHANGED=1
     # Copied beside and swapped in, so a running Hub never sees half of the new code
-    run mkdir -p "$APP"
+    unfinished
     run rm -rf "$APP/hub.new"
     run cp -r "$SRC/hub" "$APP/hub.new"
     run rm -rf "$APP/hub.new/__pycache__" "$APP/hub.old"
@@ -445,8 +457,10 @@ RestrictAddressFamilies=AF_UNIX
 WantedBy=default.target"
 if [ -f "$UNIT" ] && [ "$(cat "$UNIT")" = "$want_unit" ]; then
     note "up to date"
+    [ "$RESUMED" = 0 ] || run systemctl --user daemon-reload       # it may have been written but never read
 else
     CHANGED=1
+    unfinished
     run mkdir -p "$(dirname "$UNIT")"
     if [ "$DRY" = 1 ]; then note "would write $UNIT"; else printf '%s\n' "$want_unit" >"$UNIT"; note "wrote $UNIT"; fi
     run systemctl --user daemon-reload
@@ -460,6 +474,7 @@ if [ "$DRY" = 0 ]; then
     systemctl --user is-active --quiet "$UNIT_NAME" && [ -S "$SOCK" ] ||
         die "the service didn't start. See: journalctl --user -u $UNIT_NAME -n 20"
     note "running, on $SOCK"
+    finished
 fi
 
 say "Each night: prune versions replaced over 90 days ago, copy to $BACKUP, check (doctor)"
@@ -519,10 +534,12 @@ if [ -f "$UNITS/$NIGHTLY.service" ] && [ "$(cat "$UNITS/$NIGHTLY.service")" = "$
 elif [ "$DRY" = 1 ]; then
     note "would write $UNITS/$NIGHTLY.service and .timer"
 else
+    unfinished
     printf '%s\n' "$want_nightly_service" >"$UNITS/$NIGHTLY.service"
     printf '%s\n' "$want_nightly_timer" >"$UNITS/$NIGHTLY.timer"
     note "wrote $UNITS/$NIGHTLY.service and .timer"
     run systemctl --user daemon-reload
+    finished
 fi
 if [ -z "$OFFSITE" ]; then
     if [ -f "$UNITS/$OFFSITE_UNIT.service" ]; then
@@ -543,9 +560,11 @@ else
     elif [ "$DRY" = 1 ]; then
         note "would write $UNITS/$OFFSITE_UNIT.service"
     else
+        unfinished
         printf '%s\n' "$want_offsite" >"$UNITS/$OFFSITE_UNIT.service"
         note "wrote $UNITS/$OFFSITE_UNIT.service: after each nightly run, the copy to $(masked "$OFFSITE")"
         run systemctl --user daemon-reload
+        finished
     fi
 fi
 run systemctl --user enable --now "$NIGHTLY.timer"

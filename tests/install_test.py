@@ -15,6 +15,8 @@ SCRIPT = os.path.join(ROOT, "install-server.sh")
 STUBS = {
     "systemctl": r'''#!/bin/sh
 echo "systemctl $*" >>"$STUBS/log"
+# $STUBS/fail holds the arguments that fail, for a run that ends there
+if [ -f "$STUBS/fail" ] && [ "$*" = "$(cat "$STUBS/fail")" ]; then exit 1; fi
 case " $* " in
     *" restart "*)
         mkdir -p "$XDG_RUNTIME_DIR/nightdrive-hub"
@@ -187,6 +189,43 @@ class Install(unittest.TestCase):
         os.remove(os.path.join(code, "names.py"))
         self.assertTrue(restarts())
         self.assertFalse(restarts())
+
+    def test_a_run_that_ended_before_the_restart_is_finished_by_the_next(self):
+        """The files are up to date then and the old Hub still runs: only what the first run left tells (#5821)."""
+        self.install()
+        code = self.path(".local/share/nightdrive-hub/hub/main.py")
+        unit = os.path.join(self.units, "nightdrive-hub.service")
+        nightly = os.path.join(self.units, "nightdrive-hub-nightly.service")
+        reload, restart = "systemctl --user daemon-reload", "systemctl --user restart nightdrive-hub.service"
+        fail = os.path.join(self.stubs, "fail")
+        for older, stops_at, restarted in (
+                (code, "--user enable nightdrive-hub.service", False),
+                (code, "--user restart nightdrive-hub.service", True),
+                (unit, "--user daemon-reload", False),
+                (nightly, "--user daemon-reload", False)):
+            with self.subTest(older=os.path.basename(older), stops_at=stops_at):
+                with open(older, "a") as f:
+                    f.write("# older\n")
+                with open(fail, "w") as f:
+                    f.write(stops_at)
+                log = len(self.log())
+                status, out = self.run_script()
+                self.assertNotEqual(status, 0, out)
+                self.assertEqual(restart in self.log()[log:], restarted)
+                with open(older) as f:
+                    self.assertNotIn("# older", f.read())
+                os.remove(fail)
+                # A dry run in between doesn't take it as done
+                self.install("--dry-run")
+                log = len(self.log())
+                self.install()
+                ran = self.log()[log:]
+                self.assertIn(reload, ran)
+                self.assertIn(restart, ran)
+                self.assertLess(ran.index(reload), ran.index(restart))
+                log = len(self.log())
+                self.install()
+                self.assertNotIn(restart, self.log()[log:])
 
     def test_folder_with_a_space(self):
         data = self.path("my disk/hub")
