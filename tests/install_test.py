@@ -153,6 +153,32 @@ class Install(unittest.TestCase):
         self.install("--dry-run")
         self.assertEqual(self.snapshot(), before)
 
+    def test_the_podcasts_service(self):
+        """Beside the Hub, on a socket of its own, the data hidden from it; started again only with new code."""
+        self.install()
+        with open(os.path.join(self.units, "nightdrive-hub-podcasts.service")) as f:
+            unit = f.read()
+        self.assertIn("-m hub podcasts --socket %t/nightdrive-hub/podcasts.sock\n", unit)
+        self.assertIn('InaccessiblePaths="-%s" "-%s"\n' % (self.path("nightdrive-hub"),
+                                                          self.path("nightdrive-hub-backup")), unit)
+        with open(os.path.join(self.units, "nightdrive-hub.service")) as f:
+            self.assertIn(" --podcasts-socket %t/nightdrive-hub/podcasts.sock\n", f.read())
+        self.assertIn("ProtectHome=tmpfs\n", unit)
+        # Of the runtime folder only the Hub's own: not the user's D-Bus
+        self.assertRegex(unit, r'BindReadOnlyPaths="-[^"]*/nightdrive-hub" "%t/nightdrive-hub"\n')
+        restart = "systemctl --user restart nightdrive-hub-podcasts.service"
+        self.assertEqual(self.log().count(restart), 1)
+        self.install()
+        self.assertEqual(self.log().count(restart), 1)
+        with open(self.path(".local/share/nightdrive-hub/hub/podcasts/net.py"), "a") as f:
+            f.write("# older\n")
+        self.install()
+        self.assertEqual(self.log().count(restart), 2)
+        code, out = self.run_script("--uninstall")
+        self.assertEqual(code, 0, out)
+        self.assertIn("systemctl --user disable --now nightdrive-hub-podcasts.service", self.log())
+        self.assertEqual(os.listdir(self.units), [])
+
     def test_without_diff_only_changed_code_restarts_the_hub(self):
         """A minimal server has no diffutils: the PATH here has every program but those."""
         tools = os.path.join(self.dir, "tools")

@@ -259,6 +259,8 @@ What a client does when the Hub can't settle something is the app's, the same on
     Hub's takes the name, this device's recording and its transcript become `NAME (device).wav` and `.txt`. A
     transcript made on both: the Hub's in place, this one's kept aside.
   - Deleted on one device: to the trash on the others, never deleted outright.
+- **podcasts**: subscriptions, feeds, places and Up Next, and the feeds fetched on the Hub's machine: a page of its own,
+  [podcasts.md](podcasts.md).
 
 ## Access
 
@@ -271,6 +273,8 @@ The Hub is for one person's devices.
   In a sandbox with a user namespace of its own (systemd's, for a user service) root shows on the socket as the
   overflow uid (65534) like every other user, so there the Hub takes that uid only when the socket's folder is its
   user's alone (700), and doesn't start otherwise.
+- **A service beside the Hub** (podcasts.md): a second Unix socket that lets in only processes of the Hub's own user, by the
+  socket's own word, and serves one collection's changes and files. Anything else there is `403`.
 - **Local** (development and tests): the Hub listens on `127.0.0.1:PORT` and lets in requests whose `Host` is its own,
   so a web page can't reach it through a rebound name. Any user of that computer can, so it is not for a shared
   machine.

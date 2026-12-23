@@ -22,6 +22,8 @@
 #   tailscale serve --https=PORT                          the tailnet's HTTPS to that socket
 #   ~/.config/systemd/user/nightdrive-hub-nightly.{service,timer}   each night: prune (90 days), a copy to BACKUP,
 #                                                         doctor (a failed run shows in systemctl --user --failed)
+#   ~/.config/systemd/user/nightdrive-hub-podcasts.service          fetches the subscribed podcasts' feeds
+#                                                         (install/podcasts.sh, docs/podcasts.md)
 #   with --offsite REPO (needs restic): ~/.config/systemd/user/nightdrive-hub-offsite.service, started after each
 #                                                         nightly run: BACKUP to restic's REPO (hub/offsite.py), its
 #                                                         password in ~/.config/nightdrive-hub/offsite-password;
@@ -81,6 +83,9 @@ die() { printf '\nStopped: %s\n' "$*" >&2; exit 1; }
 run() {
     if [ "$DRY" = 1 ]; then note "would run: $*"; else note "\$ $*"; "$@"; fi
 }
+
+# shellcheck source=install/podcasts.sh
+. "$SRC/install/podcasts.sh"
 
 given() { case "$GIVEN" in *" $1 "*) return 0 ;; esac; return 1; }
 
@@ -198,6 +203,7 @@ if [ "$UNINSTALL" = 1 ]; then
     else
         note "no service: nothing to stop"
     fi
+    podcasts_uninstall
     if [ -f "$UNITS/$NIGHTLY.timer" ]; then
         run systemctl --user disable --now "$NIGHTLY.timer" || true
         run rm -f "$UNITS/$NIGHTLY.timer" "$UNITS/$NIGHTLY.service"
@@ -443,12 +449,13 @@ Description=Nightdrive Hub: carries apps' files between one person's devices
 
 [Service]
 WorkingDirectory=$APP
-ExecStart=$PY -m hub serve --data \"$DATA\" --socket %t/nightdrive-hub/hub.sock$owner_arg
+ExecStart=$PY -m hub serve --data \"$DATA\" --socket %t/nightdrive-hub/hub.sock --podcasts-socket %t/$PODCASTS_SOCK$owner_arg
 UMask=0077
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=nightdrive-hub
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ReadWritePaths=\"$DATA\"
 $SANDBOX
 RestrictAddressFamilies=AF_UNIX
@@ -474,8 +481,13 @@ if [ "$DRY" = 0 ]; then
     systemctl --user is-active --quiet "$UNIT_NAME" && [ -S "$SOCK" ] ||
         die "the service didn't start. See: journalctl --user -u $UNIT_NAME -n 20"
     note "running, on $SOCK"
-    finished
 fi
+
+say "The podcasts' service, $PODCASTS_UNIT: fetches the feeds you subscribe to on your devices"
+# Before it starts: a folder that isn't there yet can't be hidden from it
+[ -d "$BACKUP" ] || run mkdir -p -m 700 "$BACKUP"
+[ -z "$OFFSITE" ] || [ -d "$OFFSITE_CACHE" ] || run mkdir -p -m 700 "$OFFSITE_CACHE"
+podcasts_install "$CHANGED"
 
 say "Each night: prune versions replaced over 90 days ago, copy to $BACKUP, check (doctor)"
 # Made here, empty: the sandbox can only let the copy write into a folder that is there

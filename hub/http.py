@@ -205,6 +205,10 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, method):
         url = urlsplit(self.path)
         query = parse_qs(url.query)
+        # A service's socket (access.OwnUser) has its collection's changes and files and nothing else
+        only = getattr(self.access, "collection", None)
+        if only and not url.path.startswith((FILE_PREFIX + only + "/files/", FILE_PREFIX + only + "/changes")):
+            raise Fail(403, "forbidden", "Only the collection %s here" % only)
         if url.path == "/v1/info":
             self._only(method, "GET")
             info = {"name": "Nightdrive Hub", "protocol": 1, "server": self.store.server_id,
@@ -435,7 +439,7 @@ class LocalServer(Stoppable, limits.Gate, ThreadingHTTPServer):
 
 
 class SocketServer(Stoppable, limits.Gate, socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    """HTTP on a Unix socket, for tailscaled alone (access.py)."""
+    """HTTP on a Unix socket, for tailscaled alone, or for one service of the Hub's own user (access.py)."""
     daemon_threads = True
     request_queue_size = socket.SOMAXCONN   # tailscaled answers 502 rather than wait on a full backlog
 
@@ -444,7 +448,7 @@ class SocketServer(Stoppable, limits.Gate, socketserver.ThreadingMixIn, socketse
 
 
 def make_server(store, access, port=None, sock=None):
-    """A server on 127.0.0.1:port (access.Local) or on the Unix socket `sock` (access.Tailnet)."""
+    """A server on 127.0.0.1:port (access.Local) or on the Unix socket `sock` (access.Tailnet, access.OwnUser)."""
     base = Handler if sock else LocalHandler
     handler = type("HubHandler", (base,), {"store": store, "access": access,
                                            "uploads": uploads_mod.Uploads(store)})

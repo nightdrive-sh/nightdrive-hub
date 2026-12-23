@@ -10,6 +10,10 @@ In its systemd sandbox (install-server.sh: ProtectSystem and the like) the Hub r
 its own user, so root's uid reads as the overflow uid (65534), as does every other user's. There the socket's folder
 must be the Hub user's alone (700): then only root can reach the socket, and the overflow uid can only be tailscaled.
 
+OwnUser: a second socket for a service of the Hub's own user on the same machine (hub/podcasts): only that user's
+processes, by the socket's own word (SO_PEERCRED), and only the one collection it is for. Such a process could read
+the data folder anyway; its unit keeps it from that, and this socket keeps it to its collection.
+
 Local: 127.0.0.1:PORT for development and tests. It only lets in a Host of its own, so a web page in a browser here
 can't reach it through a rebound name (DNS rebinding). Any user of this computer could, which is why it's for tests.
 """
@@ -28,9 +32,9 @@ OWNER_KEEP = 300        # seconds a known owner is kept before asking again (a l
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
 
 
-def default_socket():
+def default_socket(name="hub.sock"):
     runtime = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
-    return os.path.join(runtime, "nightdrive-hub", "hub.sock")
+    return os.path.join(runtime, "nightdrive-hub", name)
 
 
 def _root_mapped(uid_map="/proc/self/uid_map"):
@@ -101,6 +105,20 @@ class Owner:
                 self.login = self.ask()
                 self.at = time.time()
             return self.login
+
+
+class OwnUser:
+    """A service beside the Hub, on a socket of its own: this user's processes, and `collection` alone."""
+
+    def __init__(self, collection):
+        self.collection = collection
+
+    def allowed(self, headers):
+        return True         # verify has looked at who connects
+
+    def verify(self, conn):
+        # Never the overflow uid, which stands for every user a namespace doesn't map
+        return peer_uid(conn) == os.geteuid() != _overflow_uid()
 
 
 class Tailnet:

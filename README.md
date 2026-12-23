@@ -7,6 +7,7 @@ with Python 3.9 or newer and nothing else, Nightdrive or not.
 
 - [docs/protocol.md](docs/protocol.md): the requests, the rules for names and conflicts, who gets in. With
   `tests/cases/`, it is the contract every client follows.
+- [docs/podcasts.md](docs/podcasts.md): the podcasts' collection, whose feeds a service beside the Hub fetches.
 - The client (`nightdrive hub join | sync | status`) is in Nightdrive's dotfiles.
 
 ## Install it
@@ -27,7 +28,10 @@ Run again (to update the code), it keeps the installed Hub's data folder, nightl
 not given and says what a given one changes (`--no-offsite` ends the copy off the machine); moving the Hub to another data folder needs `--switch-data`, as the
 devices see a different Hub there, and another port `--switch-port`. Its checks come before it changes anything.
 
-Both services run sandboxed (`systemd-analyze --user security nightdrive-hub`): they may write only the data folder,
+The podcasts' service (`nightdrive-hub-podcasts`) comes with it: it fetches the feeds of the podcasts subscribed to on
+the devices, about once an hour, and does nothing until there is one ([docs/podcasts.md](docs/podcasts.md)).
+
+The Hub and its nightly run are sandboxed (`systemd-analyze --user security nightdrive-hub`): they may write only the data folder,
 the socket's folder and the nightly copy, have no network but Unix sockets, and a system call filter (the one for `--offsite` has the
 network, and only the call filter: ssh doesn't work in a user namespace). The file system
 part needs unprivileged user namespaces, and an older systemd (252, EL9) can't give a user service all of it: the

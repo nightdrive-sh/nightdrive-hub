@@ -5,7 +5,7 @@
   HOME and XDG_RUNTIME_DIR and nothing of the desktop's or a Claude session's environment, so a test that passes only
   on a developer's machine fails here as it would in CI. Every --python given runs them all (CI: the newest Python
   and 3.9, the oldest the README promises).
-- install-server.sh: bash -n and shellcheck, with no baseline: it is clean and stays so.
+- install-server.sh and install/: bash -n and shellcheck, with no baseline: it is clean and stays so.
 - --secrets: gitleaks over every commit of the history (CI checks out all of it).
 
 Exits 1 when any check fails; each failure's output is printed.
@@ -19,7 +19,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TIMEOUT = 300  # seconds per test file; the slowest (limits_test.py) takes well under a minute
-SCRIPTS = ["install-server.sh"]
+SCRIPTS = ["install-server.sh", "install/podcasts.sh"]
 # Kept from the caller's environment; everything else (the desktop's, a Claude session's, PYTHON*) is left out.
 KEEP_ENV = ("PATH", "TZ", "LANG", "LC_ALL", "TMPDIR")
 
@@ -60,7 +60,7 @@ def scripts():
     """Number of scripts that fail bash -n or shellcheck."""
     failed = 0
     for s in SCRIPTS:
-        for cmd in (["bash", "-n", s], ["shellcheck", s]):
+        for cmd in (["bash", "-n", s], ["shellcheck", "-x", s]):
             ok, out = run(cmd)
             print(f"{cmd[0]}: {s}: {'ok' if ok else 'FAILED'}")
             if not ok:

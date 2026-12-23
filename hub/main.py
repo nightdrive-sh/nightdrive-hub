@@ -1,6 +1,7 @@
 """The Hub's command:
 
-    python3 -m hub serve --data DIR (--port N | --socket PATH) [--owner LOGIN]
+    python3 -m hub serve --data DIR (--port N | --socket PATH) [--owner LOGIN] [--podcasts-socket PATH]
+    python3 -m hub podcasts [--socket PATH]                 fetch the subscribed podcasts' feeds (podcasts/fetcher.py)
     python3 -m hub backup --data DIR DEST [--link] [--json]     a copy to keep (backup.py)
     python3 -m hub restore COPY --data NEWDIR [--json]      the Hub again from a copy, with a new id
     python3 -m hub doctor --data DIR [--fix] [--json]       is the data whole? (doctor.py)
@@ -15,8 +16,10 @@ import json
 import os
 import signal
 import sys
+import threading
 
 from . import access, backup, doctor, http, offsite, prune, store
+from .podcasts import client as podcasts_client, fetcher
 
 
 def parse(argv):
@@ -29,6 +32,11 @@ def parse(argv):
     where.add_argument("--socket", help="serve this Unix socket, for tailscale serve (default: %s)"
                        % access.default_socket())
     s.add_argument("--owner", help="the Tailscale login let in on the socket (default: this machine's user)")
+    s.add_argument("--podcasts-socket", help="serve the podcasts' collection to `hub podcasts` on this Unix socket")
+    f = sub.add_parser("podcasts", help="fetch the feeds of the podcasts the devices subscribed to (a service)")
+    f.add_argument("--socket", default=access.default_socket("podcasts.sock"),
+                   help="the Hub's --podcasts-socket (default: %(default)s)")
+    f.add_argument("--hub", help="a Hub on http://127.0.0.1:PORT instead, whose feeds may be local too (tests)")
     b = sub.add_parser("backup", help="bring a copy of the data up to date (safe while the Hub serves)")
     b.add_argument("--data", required=True)
     b.add_argument("dest", help="the copy's folder (made if missing)")
@@ -80,6 +88,11 @@ def serve(args):
         guard = access.Tailnet(access.Owner(args.owner), access.tailscaled_uid(sock))
         server = http.make_server(st, guard, sock=sock)
         where = sock + " (for tailscale serve)"
+    beside = None
+    if args.podcasts_socket:
+        access.make_socket_dir(args.podcasts_socket)
+        beside = http.make_server(st, access.OwnUser(podcasts_client.NAME), sock=args.podcasts_socket)
+        threading.Thread(target=beside.serve_forever, daemon=True).start()
     # systemd stops a service with SIGTERM, a terminal with Ctrl-C: both end serve_forever between two connections
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda signum, frame: server.request_stop())
@@ -87,6 +100,9 @@ def serve(args):
     try:
         server.serve_forever()
     finally:
+        if beside:
+            beside.shutdown()
+            beside.server_close()
         server.server_close()
     return 0
 
@@ -179,6 +195,8 @@ def main(argv=None):
         except (store.Busy, ValueError, OSError) as e:      # rows.BadRow and store.Outside are ValueErrors
             print("hub serve: %s" % e, file=sys.stderr)
             return 1
+    if args.command == "podcasts":
+        return fetcher.run(args.hub or args.socket, local=bool(args.hub))
     os.umask(0o077)     # copies and restored Hubs hold every version of every file: the user's alone
     fn = {"backup": run_backup, "restore": run_restore, "doctor": run_doctor, "prune": run_prune,
           "offsite": run_offsite}[args.command]
