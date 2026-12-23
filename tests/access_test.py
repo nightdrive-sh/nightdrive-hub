@@ -114,10 +114,11 @@ class SocketTest(unittest.TestCase):
         self.assertEqual(os.stat(os.path.dirname(self.sock)).st_mode & 0o777, 0o700)
 
     def test_only_tailscaled_may_connect(self):
-        # The test runs as a user, not as root, so it is "anyone but tailscaled": dropped without an answer
+        # The test runs as a user, not as root, so it is "anyone but tailscaled": dropped without an answer.
+        # Under load the Hub may close before the request is sent, and then sending it fails (BrokenPipeError).
         if os.getuid() == access.TAILSCALED_UID:
             self.skipTest("runs as root")
-        with self.assertRaises((http.client.RemoteDisconnected, ConnectionResetError)):
+        with self.assertRaises((http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError)):
             self.get({"Tailscale-User-Login": OWNER})
 
     def test_through_tailscaled_only_the_owner(self):
