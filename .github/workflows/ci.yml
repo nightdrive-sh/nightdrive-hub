@@ -23,11 +23,10 @@ jobs:
     # Fedora, as Nightdrive's CI: Python 3.9, ShellCheck and gitleaks come as its signed packages, not as downloads
     # or third-party actions. By tag, not digest: Fedora's registry drops an old digest within weeks, and this job
     # holds no secret and can write nothing.
-    # diffutils: install-server.sh tells by diff whether the code changed, and the image comes without it.
     container: registry.fedoraproject.org/fedora:44
     steps:
       - name: Install the tools
-        run: dnf -y -q install git-core python3 python3.9 ShellCheck gitleaks restic diffutils
+        run: dnf -y -q install git-core python3 python3.9 ShellCheck gitleaks restic
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # gitleaks reads every commit

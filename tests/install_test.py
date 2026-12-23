@@ -151,6 +151,43 @@ class Install(unittest.TestCase):
         self.install("--dry-run")
         self.assertEqual(self.snapshot(), before)
 
+    def test_without_diff_only_changed_code_restarts_the_hub(self):
+        """A minimal server has no diffutils: the PATH here has every program but those."""
+        tools = os.path.join(self.dir, "tools")
+        os.mkdir(tools)
+        for folder in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep):
+            for name in os.listdir(folder) if os.path.isdir(folder) else ():
+                link = os.path.join(tools, name)
+                if name not in ("diff", "cmp", "diff3", "sdiff") and not os.path.lexists(link):
+                    os.symlink(os.path.join(os.path.abspath(folder), name), link)
+        self.env["PATH"] = self.stubs + os.pathsep + tools
+        self.assertIsNone(shutil.which("diff", path=self.env["PATH"]))
+
+        def restarts():
+            log = len(self.log())
+            self.install()
+            return any(" restart " in line + " " for line in self.log()[log:])
+
+        code = self.path(".local/share/nightdrive-hub/hub")
+        self.assertTrue(restarts())
+        self.assertFalse(restarts())
+        # Python's own cache, which the running Hub makes, is no change
+        os.makedirs(os.path.join(code, "__pycache__"), exist_ok=True)
+        with open(os.path.join(code, "__pycache__", "main.pyc"), "w") as f:
+            f.write("x")
+        self.assertFalse(restarts())
+        # A file that differs, one too many and one missing each are
+        with open(os.path.join(code, "main.py"), "a") as f:
+            f.write("# older\n")
+        self.assertTrue(restarts())
+        with open(os.path.join(code, "gone.py"), "w") as f:
+            f.write("")
+        self.assertTrue(restarts())
+        self.assertFalse(os.path.exists(os.path.join(code, "gone.py")))
+        os.remove(os.path.join(code, "names.py"))
+        self.assertTrue(restarts())
+        self.assertFalse(restarts())
+
     def test_folder_with_a_space(self):
         data = self.path("my disk/hub")
         self.install("--data", data, "--backup", self.path("my disk/copy"), "--owner", "me@x")

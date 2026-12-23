@@ -344,8 +344,25 @@ fi
 
 say "The server's code, in $APP/hub"
 [ -f "$SRC/hub/main.py" ] || die "run this from a checkout of nightdrive-hub ($SRC has no hub/)."
+# Whether two folders have the same files with the same contents, __pycache__ aside. By Python, which the Hub needs
+# anyway: a minimal server has no diff, and every run would then look like an update and restart the Hub.
+same_code() {
+    "$PY" -I - "$1" "$2" 2>/dev/null <<'PY'
+import os, sys
+def files(top):
+    found = {}
+    for folder, dirs, names in os.walk(top):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in names:
+            path = os.path.join(folder, name)
+            with open(path, "rb") as f:
+                found[os.path.relpath(path, top)] = f.read()
+    return found
+sys.exit(files(sys.argv[1]) != files(sys.argv[2]))
+PY
+}
 CHANGED=0
-if [ -d "$APP/hub" ] && diff -rq -x __pycache__ "$SRC/hub" "$APP/hub" >/dev/null 2>&1; then
+if [ -d "$APP/hub" ] && same_code "$SRC/hub" "$APP/hub"; then
     note "up to date"
 else
     CHANGED=1
