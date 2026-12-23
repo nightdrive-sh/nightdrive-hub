@@ -106,7 +106,8 @@ password manager**, as nothing in the backup can be read without it. For a repos
 there first. It keeps 7 daily, 8 weekly, 24 monthly and 10 yearly snapshots, prunes weekly and reads 5 % of the data
 back monthly. A run that fails shows in `systemctl --user --failed`, and `GET /v1/info` says when the last one went, so
 the computers can warn. S3 keys go in `~/.aws/credentials`. A rest server's user and
-password aren't taken in the address, where every user of the machine could read them: the installer says where they go.
+password aren't taken in the address, where every user of the machine could read them: they go in
+`~/.config/nightdrive-hub/offsite-env` (600), and the installer says how.
 
 Back from it, on any machine with restic and the password (and this repo, for the last line):
 

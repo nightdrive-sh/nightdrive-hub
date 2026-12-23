@@ -278,14 +278,41 @@ class Install(unittest.TestCase):
         self.install()
         before = self.snapshot()
         for repo in ("rest:https://me:hunter2@box:8000/hub", "rest:http://:hunter2@box/", "rest:https://me:hun/ter2@box:8000/hub",
-                     "rclone::sftp,host=box,user=me,pass=hunter2:hub"):
+                     "rest:https://me@example.com:hunter2@box:8000/hub", "rest:https://me@example.com:hun/ter2@box:8000/hub",
+                     "rest:https://me:hun@ter2@box/", "rest:https://me:hunter2@[::1]:8000/",
+                     "rclone::sftp,host=box,user=me,pass=hunter2:hub", "rclone::sftp,key_file_pass=hunter2,host=box:hub",
+                     "rclone::s3,access_key_id=me,secret_access_key=hunter2:hub",
+                     "rclone::webdav,bearer_token=hunter2,url='https://box/':hub"):
             code, out = self.run_script("--offsite", repo)
             self.assertEqual(code, 1, out)
             self.assertIn("has a password in it", out)
-            self.assertNotRegex(out, "hun/?ter2")
+            self.assertNotRegex(out, "hun[/@]?ter2")
             self.assertEqual(self.snapshot(), before)
-        for repo in ("sftp://me@box:2222//srv/hub", "rest:https://box/me@home/", "s3:https://s3.example.com/hub"):
+        for repo in ("sftp://me@box:2222//srv/hub", "rest:https://box/me@home/", "s3:https://s3.example.com/hub",
+                     "rest:https://box:8000/me@home/", "rest:https://me@example.com@box:8000/me@home/",
+                     "rest:https://[::1]:8000/me@home/", "sftp:me@box:/srv/me@home",
+                     "rclone::sftp,host=box,key_file=/home/me/.ssh/hub,ask_password=false:hub"):
             self.install("--offsite", repo)
+
+    def test_a_rest_servers_password_goes_in_a_file_of_its_own(self):
+        """The advice followed as it is said: a file for this user alone, read the same by the shell and by systemd"""
+        code, out = self.run_script("--offsite", "rest:https://me:hunter2@box:8000/hub")
+        self.assertEqual(code, 1, out)
+        env = self.path(".config/nightdrive-hub/offsite-env")
+        make = next(line for line in out.splitlines() if "install -D" in line)
+        subprocess.run(["sh", "-c", make], env=self.env, check=True)
+        self.assertEqual(os.stat(env).st_mode & 0o777, 0o600)
+        secret = "50%h a  b$HOME\\n#\"x"
+        with open(env, "w") as f:
+            f.write("RESTIC_REST_USERNAME='me@example.com'\nRESTIC_REST_PASSWORD='%s'\n" % secret)
+        load = out[out.index("set -a;"):].splitlines()[0]
+        r = subprocess.run(["sh", "-c", load + '; exec printenv RESTIC_REST_PASSWORD'], env=self.env,
+                           capture_output=True, text=True, check=True)
+        self.assertEqual(r.stdout, secret + "\n")
+        out = self.install("--offsite", "rest:https://box:8000/hub")
+        unit = self.unit("nightdrive-hub-offsite.service")
+        self.assertIn("\nEnvironmentFile=-%s\n" % env, unit)
+        self.assertNotIn(secret, unit + out)
 
     def test_a_password_an_older_one_took_isnt_said(self):
         """An --offsite set up before the address was checked: it goes on, and says how to be rid of the password"""

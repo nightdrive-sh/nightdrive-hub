@@ -24,8 +24,9 @@
 #                                                         doctor (a failed run shows in systemctl --user --failed)
 #   with --offsite REPO (needs restic): ~/.config/systemd/user/nightdrive-hub-offsite.service, started after each
 #                                                         nightly run: BACKUP to restic's REPO (hub/offsite.py), its
-#                                                         password in ~/.config/nightdrive-hub/offsite-password
-# --uninstall removes all but DATA, BACKUP, REPO and its password, which it leaves for the user to keep or delete.
+#                                                         password in ~/.config/nightdrive-hub/offsite-password;
+#                                                         a rest server's login in offsite-env there, if you make it
+# --uninstall removes all but DATA, BACKUP, REPO, its password and offsite-env, which it leaves for the user to keep or delete.
 set -euo pipefail
 
 PORT=8470                                   # the Hub's usual port; 443 is often a web server's already
@@ -39,6 +40,7 @@ NIGHTLY=nightdrive-hub-nightly
 OFFSITE_UNIT=nightdrive-hub-offsite
 OFFSITE=""                                  # restic's repository for the copy off this machine; none by default
 OFFSITE_PASSWORD="${XDG_CONFIG_HOME:-$HOME/.config}/nightdrive-hub/offsite-password"
+OFFSITE_ENV="${OFFSITE_PASSWORD%/*}/offsite-env"        # the user's own, if any: what restic needs to log in (600)
 OFFSITE_STATE="$HOME/.local/state/nightdrive-hub"      # offsite.py's state_file() is in it
 OFFSITE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/nightdrive-hub"
 RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -99,14 +101,26 @@ case "$DATA$BACKUP$OWNER$OFFSITE" in
 esac
 # In the address the password would be read by every user of this machine: in the service's process while the copy goes, in
 # its unit and in what this prints
-has_password() { printf '%s' "$1" | grep -Eq '://[^@]*:[^@]*@|[,:]pass(word)?='; }
+# - NAME:PASSWORD@ in the authority: what is before the first / ? or #, up to its last @, as the name may be an e-mail
+# - a password with one of those three in it: what stands for the port isn't a number, and an @ comes later. An @ in the
+#   path alone (https://box:8000/me@home/) is no password.
+# - the options rclone takes in the address (rclone::sftp,host=box,pass=...:folder) that hold a secret
+has_password() {
+    printf '%s' "$1" | grep -Eq \
+        -e '://[^/?#]*:[^/?#]*@' \
+        -e '://([^/?#]*@)?(\[[^]]*\]|[^]/?#@:[]*):([^/?#]*[^0-9/?#][^/?#]*)?[/?#].*@' && return 0
+    printf '%s' "$1" | grep -Eo '[,:][a-z0-9_]+=' | grep -Ev '^.(ask_password|public_key)=' |
+        grep -Eq '(pass|password2?|passphrase|secret|token|key|key_pem|key_base64|service_account_credentials|config_credentials|sas_url|connection_string|access_grant|mnemonic|cookies|headers)=$'
+}
 masked() { if has_password "$1"; then printf '(an address with a password in it)'; else printf '%s' "$1"; fi; }
-WITHOUT="Give it without the password. For restic's rest server (rest:https://HOST/...), export RESTIC_REST_USERNAME and
-   RESTIC_REST_PASSWORD before this, and after it give them to the service too, or its nightly copies fail:
-   systemctl --user edit $OFFSITE_UNIT, and there
-     [Service]
-     Environment=RESTIC_REST_USERNAME=...
-     Environment=RESTIC_REST_PASSWORD=..."
+WITHOUT="Give it without the password. For restic's rest server (rest:https://HOST/...), the service reads its user and
+   password from a file only you can read:
+     install -D -m 600 /dev/null \"$OFFSITE_ENV\"
+   and in it, with an editor, these two lines, the quotes as here:
+     RESTIC_REST_USERNAME='...'
+     RESTIC_REST_PASSWORD='...'
+   Then for this run too, in the shell you start it from: set -a; . \"$OFFSITE_ENV\"; set +a
+   For rclone: a remote of its own (rclone config), and --offsite rclone:REMOTE:FOLDER."
 if has_password "$OFFSITE"; then
     die "the address given with --offsite has a password in it, which every user of this machine could read.
    $WITHOUT"
@@ -443,6 +457,7 @@ after_offsite=""
 After=$OFFSITE_UNIT.service"
 [ -z "$OFFSITE" ] || start_offsite="
 ExecStopPost=$(command -v systemctl) --user --no-block start $OFFSITE_UNIT.service"
+# EnvironmentFile takes its path as it is, without quotes; - as most have no such file
 want_offsite="[Unit]
 Description=Nightdrive Hub: the nightly copy to a place off this machine
 
@@ -450,6 +465,7 @@ Description=Nightdrive Hub: the nightly copy to a place off this machine
 Type=oneshot
 WorkingDirectory=$APP
 ExecStart=$PY -m hub offsite run \"$BACKUP\" --repo \"$OFFSITE\" --password-file \"$OFFSITE_PASSWORD\" --cache \"$OFFSITE_CACHE\"
+EnvironmentFile=-$OFFSITE_ENV
 UMask=0077
 Nice=10
 TimeoutStartSec=12h
