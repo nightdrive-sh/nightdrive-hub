@@ -97,6 +97,13 @@ case "$DATA$BACKUP$OWNER$OFFSITE" in
     *[[:cntrl:]%\"\\\$]*)
         die "--data, --backup, --offsite and --owner can't hold %, \$, \", \\ or a control character: they go in systemd units." ;;
 esac
+# In the address the password would be read by every user of this machine: in the unit's process while the copy goes, in
+# what this prints and in the unit. Not said here either
+if printf '%s' "$OFFSITE" | grep -q '://[^/@]*:[^/]*@'; then
+    die "the address given with --offsite has a password in it, which would be left in the service and the process list.
+   Give it without USER:PASSWORD@. For restic's rest server, export RESTIC_REST_USERNAME and RESTIC_REST_PASSWORD
+   before this, and give them to the service too: systemctl --user edit $OFFSITE_UNIT"
+fi
 [ "$DRY" = 0 ] || note "(dry run: nothing is changed)"
 
 have_tailscale() { command -v tailscale >/dev/null 2>&1; }

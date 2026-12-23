@@ -273,6 +273,19 @@ class Install(unittest.TestCase):
             f.write("left by the first try\n")
         self.assertIn("SAVE IT", self.install("--offsite", "sftp:backup-box:/home/hub"))
 
+    def test_offsite_takes_no_password_in_the_address(self):
+        """The service's process, its unit and the installer's words would all show it"""
+        self.install()
+        before = self.snapshot()
+        for repo in ("rest:https://me:hunter2@box:8000/hub", "rest:http://:hunter2@box/"):
+            code, out = self.run_script("--offsite", repo)
+            self.assertEqual(code, 1, out)
+            self.assertIn("has a password in it", out)
+            self.assertNotIn("hunter2", out)
+            self.assertEqual(self.snapshot(), before)
+        for repo in ("sftp://me@box:2222//srv/hub", "rest:https://box:8000/me@home:x/", "s3:https://s3.example.com/hub"):
+            self.install("--offsite", repo)
+
     def test_offsite_out_of_reach_changes_nothing(self):
         self.install()
         before = self.snapshot()
